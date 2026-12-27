@@ -1,0 +1,20 @@
+{
+  "name": "shipcheck",
+  "interface": {
+    "displayName": "shipcheck"
+  },
+  "plugins": [
+    {
+      "name": "shipcheck",
+      "source": {
+        "source": "url",
+        "url": "https://github.com/mateoma3008/shipcheck.git"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Security"
+    }
+  ]
+}

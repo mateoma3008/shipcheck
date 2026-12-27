@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, python: "3.9" } # las imágenes más nuevas ya no traen la 3.9
+          - { os: ubuntu-latest, python: "3.15" }
+          - { os: macos-latest, python: "3.13" }
+          - { os: windows-latest, python: "3.13" }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # shipcheck mira el historial entero
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Tests
+        run: python -m unittest discover -s tests -t . -v
+      - name: shipcheck se revisa a sí mismo
+        run: python -m shipcheck . --no-color
+      - name: Se instala y arranca como comando
+        run: |
+          python -m pip install .
+          shipcheck --version
+
+  plugin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Claude Code acepta el plugin
+        run: |
+          npm install --global @anthropic-ai/claude-code
+          claude plugin validate . --strict
+      - name: Codex instala el plugin y la skill encuentra el programa
+        run: |
+          npm install --global @openai/codex
+          codex plugin marketplace add "$GITHUB_REPOSITORY"
+          codex plugin add shipcheck@shipcheck
+          run=$(find ~/.codex -path '*revisar-repo-antes-de-publicar/scripts/run.py' -path '*cache*' | head -1)
+          test -n "$run"
+          python3 "$run" --version

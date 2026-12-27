@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shipcheck"
+version = "0.1.0"
+description = "Revisa un repo antes de hacerlo público: claves, datos personales, historial de git y lo básico."
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Mateo Martínez" }]
+keywords = ["git", "security", "secrets", "open-source", "cli"]
+classifiers = [
+    "Environment :: Console",
+    "Natural Language :: Spanish",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+]
+
+[project.urls]
+Homepage = "https://github.com/mateoma3008/shipcheck"
+Issues = "https://github.com/mateoma3008/shipcheck/issues"
+
+[project.scripts]
+shipcheck = "shipcheck.cli:main"
+
+[tool.setuptools]
+packages = ["shipcheck"]

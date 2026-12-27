@@ -1,0 +1,19 @@
+{
+  "name": "shipcheck",
+  "version": "0.1.0",
+  "description": "Revisa un repo antes de hacerlo público: claves, datos personales, historial de git y lo básico. Avisos en español, con el porqué y el arreglo.",
+  "author": {
+    "name": "Mateo Martínez",
+    "url": "https://github.com/mateoma3008"
+  },
+  "homepage": "https://github.com/mateoma3008/shipcheck",
+  "repository": "https://github.com/mateoma3008/shipcheck",
+  "license": "MIT",
+  "keywords": [
+    "security",
+    "secrets",
+    "git",
+    "open-source",
+    "spanish"
+  ]
+}

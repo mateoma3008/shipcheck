@@ -1,0 +1,2 @@
+# Los tests llevan datos falsos a propósito (ver tests/fakes.py).
+tests/
