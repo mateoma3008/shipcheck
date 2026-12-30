@@ -119,7 +119,9 @@ def _service_key(match: "re.Match[str]") -> bool:
 # Referencias al entorno, rutas, direcciones de contratos (0x + 40), «data[0].x» y reglas de validación de Laravel.
 _NOT_A_VALUE = re.compile(
     r"(?i)env\(|&&|:|sha\d{3}-|process\.env|import\.meta|os\.|~?/|0x[a-f0-9]{40}$|\w+\[\d*\]"
-    r"|(?:required|nullable|sometimes)\b"
+    r"|(?:required|nullable|sometimes)\b|(?:exists|unique|same|different|min|max|size):"
+    r"|[A-Za-z_.]+\[[^\]]*\]"  # «tokens[idx1]»
+    r"|(?:pk_test|pk_live|sb_publishable|phc)_"  # públicas por diseño: Stripe, Clerk, Supabase y PostHog
 )
 
 
@@ -129,7 +131,10 @@ def _generic_key(match: "re.Match[str]") -> bool:
 
 
 # «config.apiKeyV2», «a.b1=c.d2»: nombres de código, con los números solo al final de cada palabra.
-_CODE = re.compile(r"[A-Za-z_]+\d{0,4}(?:[^\w][A-Za-z_]+\d{0,4})*$|.*(?:&&|\|\||==|=>|!=|\?\.|::)")
+_CODE = re.compile(
+    r"[A-Za-z_]+\d{0,4}(?:[.=+/:-][A-Za-z_]+\d{0,4})*$|[A-Za-z_][\w.]*\("
+    r"|.*(?:&&|\|\||==|=>|!=|\?\.|::|\$\d{1,3}$|\{$)"  # «CancelToken$1» es de los empaquetadores
+)
 
 
 def _bare_key(match: "re.Match[str]") -> bool:
@@ -162,10 +167,25 @@ def _url_password(match: "re.Match[str]") -> bool:
     return not (_EXAMPLE_PASSWORD.match(password) or _EXAMPLE_HOST.match(host))
 
 
-def _near(match: "re.Match[str]", host: str) -> bool:
-    """True si en la conexión, o justo al lado, el servidor es `host`."""
-    around = match.string[max(0, match.start() - 200):match.end() + 200]
-    return bool(re.search(rf"(?i)(?:://|[=@])\s?\[?(?:{host})", around))
+_HOST_KEY = re.compile(r"(?i)\b(?:server|data source|host|endpoint)\s?=\s?(?:\w+:)?(?://)?([^\s;,&\"'`]+)")
+
+
+def _servers(match: "re.Match[str]") -> List[str]:
+    """Los servidores de esa misma conexión, no los de otra que esté en la misma línea."""
+    if match.re.groups == 3:  # postgres://usuario:contraseña@servidor
+        return [match.string[match.start(3):match.start(3) + 100]]
+    # Lo que sigue a la conexión hasta que se cierran las comillas: «…;Password=…;Server=…».
+    after = re.match(r"[^\"'`]{0,200}", match.string[match.end():]).group(0)
+    found = _HOST_KEY.findall(match.group(0) + after)
+    # «jdbc:mysql://servidor/app?user=…&password=…»: va delante, sin espacios en medio.
+    url = re.search(r"://([^\s\"'`]*)$", match.string[max(0, match.start() - 300):match.start()])
+    return found + ([url.group(1)] if url else [])
+
+
+def _all_servers(match: "re.Match[str]", pattern: str) -> bool:
+    """True si se sabe cuál es el servidor y encaja con `pattern`. Con que haya otro distinto, False."""
+    servers = _servers(match)
+    return bool(servers) and all(re.match(rf"(?i)(?:{pattern})(?![\w.-])", server) for server in servers)
 
 
 def _connection_password(match: "re.Match[str]") -> bool:
@@ -176,7 +196,7 @@ def _connection_password(match: "re.Match[str]") -> bool:
         or "devstoreaccount" in match.group(0)  # la clave pública del emulador de Azure
         or password.lower() in _PLACEHOLDER_WORDS
         or _EXAMPLE_PASSWORD.match(password)
-        or _near(match, r"(?:[\w-]+\.)*(?:example|ejemplo)\.\w")
+        or _all_servers(match, r"(?:[\w-]+\.)*(?:example|ejemplo)\.\w+")
         # Código y no una contraseña: «pwd=process.cwd()», «password=leer(1)», «password=this.pass», «= :password».
         or re.search(r"^[:@]\w+$|\(\)|\)\.|^[^(]*\)|^[A-Za-z_][\w.]*\((?:[^)]*|.*\))$|^[A-Za-z_]+\.[A-Za-z_.]+$", password)
     )
@@ -184,7 +204,7 @@ def _connection_password(match: "re.Match[str]") -> bool:
 
 def _on_this_computer(match: "re.Match[str]") -> bool:
     """La conexión es a localhost: la contraseña no abre nada desde fuera."""
-    return _near(match, "|".join(map(re.escape, _LOCAL)))
+    return _all_servers(match, rf"\[?(?:{'|'.join(map(re.escape, _LOCAL))})\]?")
 
 
 def _aws_secret(match: "re.Match[str]") -> bool:
@@ -299,10 +319,11 @@ def _r(pattern: str) -> "re.Pattern[str]":
 _JWT = _r(r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")
 # «ñ» puede venir como «n» con tilde aparte (macOS) o ilegible (un archivo en Windows-1252).
 _CONTRASENA = "contrase(?:ñ|n\u0303?|\ufffd)a"
-# «pass» y «key» sueltos sí («DB_PASS», «STRIPE_KEY»), pero no «passenger», «bypass» ni «keyboard».
+# «pass» y «key» sueltos sí («DB_PASS», «STRIPE_KEY»), pero no «passenger», «bypass»,
+# «keyboard» ni las que ya dicen que son públicas («RECAPTCHA_SITE_KEY», «VAPID_PUBLIC_KEY»).
 _SECRET_WORD = (
     rf"(?:passw(?:or)?d|(?<!by)(?<!com)pass(?![a-z])|pwd|{_CONTRASENA}|clave|secret"
-    r"|(?:api|access|private)[_-]?key|_key(?![a-z])|token(?!iz))"
+    r"|(?:api|access|private)[_-]?key|(?<!site)(?<!public)_key(?![a-z])|token(?!iz))"
 )
 _SECRET_NEEDS = ("pass", "pwd", "contrase", "clave", "secret", "key", "token")
 _GENERIC_WHY = "Parece un valor secreto real, no uno de ejemplo."
@@ -557,7 +578,16 @@ RULES: Sequence[Rule] = (
     ),
     Rule(
         "clave-generica", REVIEW, "Posible contraseña o clave escrita en el código",
-        # Sin comillas: .env, YAML, Dockerfile, órdenes de terminal, tablas y frases de un README.
+        # «NOMBRE=valor» que ocupa la línea entera (.env, YAML): el valor llega hasta el final, con sus «,» y «;».
+        _r(
+            rf"(?i)^\s*(?:(?:export|set|env)\s+|-\s+)?[\w.-]{{0,40}}{_SECRET_WORD}[\w-]{{0,40}}\s{{0,9}}[:=]\s{{0,9}}"
+            r"([^\s\"'#$<{(][^\s\"'`]{11,}?)[;,]?\s*(?:#.*)?$"
+        ),
+        _GENERIC_WHY, _GENERIC_FIX, group=1, validate=_bare_key, needs=_SECRET_NEEDS,
+    ),
+    Rule(
+        "clave-generica", REVIEW, "Posible contraseña o clave escrita en el código",
+        # Sin comillas en cualquier otro sitio: Dockerfile, órdenes de terminal, tablas y frases de un README.
         _r(
             rf"(?i){_SECRET_WORD}[\w-]{{0,40}}[\"'`*)\]}}]{{0,4}}(?:\s{{0,9}}(?::-|=>|[:=|>]|\s(?:es|is)\s)[\s*]{{0,9}}|\s)"
             r"([^\s\"'`#$<{(\[,;|)}\]\\]{12,})"
@@ -626,6 +656,8 @@ def redact(rule: Rule, raw: str) -> str:
         return f"{raw[:1]}… (nombre de usuario)"
     if rule.kind == "personal":
         return f"…{raw[-2:]}"
+    if rule.group:  # sin un prefijo conocido, cada carácter (y la longitud) ayuda a adivinarla
+        return f"{raw[:1]}… (tapada)"
     return f"{raw[: min(6, len(raw) // 4)]}… ({len(raw)} caracteres)"
 
 

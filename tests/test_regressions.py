@@ -374,6 +374,16 @@ class ServiceKeys(unittest.TestCase):
 
 
 class NeverShown(TempDir):
+    def test_a_password_shows_one_letter_and_not_its_length(self):
+        password = "Zk9Qw2Lr8Tn4"
+        for line in (
+            f"DB_PASS={password}", f'password = "{password}"', f"postgres://ana:{password}@db.tienda.io/a", f"curl -u ana:{password} x.io",
+            f"Server=localhost;Uid=sa;Pwd={password}", f"aws_secret_access_key = {fakes.AWS_SECRET}",
+        ):
+            with self.subTest(line=line[:20]):
+                self.assertEqual([hit.redacted for hit in scan_line(line)], ["Z… (tapada)"])
+        self.assertEqual([hit.redacted for hit in scan_line(fakes.STRIPE_LIVE)], ["sk_liv… (32 caracteres)"])
+
     def output(self, *args):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -569,6 +579,27 @@ class FormatsMissedBefore(unittest.TestCase):
         hit, = scan_line("Server=localhost;Uid=root;Pwd=" + "1234;")
         self.assertEqual(hit.rule.severity, REVIEW)
 
+    def test_another_localhost_or_example_on_the_line_does_not_excuse_a_real_server(self):
+        url, chain = "postgres://ana:" + "Zk9Qw2Lr8Tn4@db.tienda.io/app", "Server=db.tienda.io;User Id=sa;Password=" + "Zk9Qw2Lr8Tn4;"
+        self.assert_found("url-con-clave", (
+            f'"dev": "API=http://localhost:3000 DATABASE_URL={url} next dev"', f"DATABASE_URL={url} # antes: @localhost/app",
+            f"dev ? 'postgres://a:a@localhost/x' : '{url}'", url.replace("db.", "localhost."),
+        ))
+        self.assert_found("cadena-conexion", (
+            f'{{"docs":"https://example.com","db":"{chain}"}}', f"{chain} # ver https://docs.example.com/x",
+            f"API=http://localhost:3000 {chain}", "user=ana password=" + "Zk9Qw2Lr8Tn4 API=http://localhost:3000",
+        ))
+        self.assert_found("clave-local", (
+            chain.replace("db.tienda.io", "localhost"), "jdbc:mysql://localhost:3306/app?user=ana&password=" + "Zk9Qw2Lr8Tn4",
+            "Password=" + "Zk9Qw2Lr8Tn4;Server=localhost;Uid=sa", "postgres://ana:" + "Zk9Qw2Lr8Tn4@[::1]:5432/app",
+        ))
+
+    def test_unquoted_value_reaches_the_end_of_the_line(self):
+        for value in ("Zk9,Qw2;Lr8Tn4Vb6", "Zk9|Qw2)Lr8]Tn4}Vb6", "Zk9#Qw2{Lr8Tn4Vb6"):
+            for line in (f"DB_PASSWORD={value}", f"export DB_PASSWORD={value};", f"  password: {value},  # nota"):
+                with self.subTest(line=line):
+                    self.assertEqual([hit.raw for hit in scan_line(line)], [value])
+
     def test_discord_webhook_addresses(self):
         for start in ("canary.discord.com/api", "ptb.discord.com/api", "discord.com/api/v10"):
             self.assert_found("webhook-chat", (f"https://{start}/webhooks/123456789012345678/{fakes.RANDOM}",))
@@ -589,6 +620,10 @@ class NoisyInNormalRepos(unittest.TestCase):
             "exports.TokensV4PagePaginationArray = TokensV4PagePaginationArray;", "tokenizer: BertTokenizerFast2",
             "SSH_PRIVATE_KEY_PATH=~/.ssh/id_ed25519", 'contrasena = "Contraseña_incorrecta_2"',
             'ENV PATH="/home/linuxbrew/.linuxbrew/bin:${PATH}"', "'password' => 'required|string|min:8|confirmed',",
+            "STRIPE_KEY=pk_" + "test_51" + fakes.RANDOM[:32], "CLERK_KEY=pk_" + "live_" + fakes.RANDOM[:32],
+            "SUPABASE_KEY=sb_" + "publishable_" + fakes.RANDOM[:31], "POSTHOG_KEY=phc_" + fakes.RANDOM[:40],
+            "RECAPTCHA_SITE_KEY=6Le" + fakes.RANDOM[:37], "'api_token' => 'exists:users,api_token2',",
+            "axios.CancelToken = CancelToken$1;", "masking_key = 4.times.map{",
             "last_token = tokens[idx1]", "Token::UnicodeProperty::Age_V1_9_3 = T", "const userPassword = getPasswordR3R4(opt)",
             "TokensV4 = service_tokens_1.ServiceTokensV4PagePaginationArray;", '"tokens": "sha512-2kx1Q0Bz3uXy9AbCdEfGhIjK"',
             "postgresql://user:mypassword@localhost/db", "postgres://user:password123@localhost/db", "postgres://user:db_password@db.interna/app", "password: '#{tk2.inspect}'",
