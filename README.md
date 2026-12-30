@@ -80,13 +80,13 @@ pipx install git+https://github.com/mateoma3008/shipcheck.git
 
 | Gravedad | Qué significa | Qué busca |
 |---|---|---|
-| **Bloquea** | No lo publiques así | Claves de Anthropic, OpenAI, OpenRouter, Google, Groq, xAI, Perplexity, ElevenLabs, Replicate, Hugging Face, Supabase, Vercel, Cloudflare, AWS, Stripe, GitHub, GitLab, npm, PyPI, Resend, SendGrid, Slack, Discord, Telegram, Notion y Linear; claves privadas y de carteras de criptomonedas; direcciones de bases de datos con contraseña; archivos `.env`, certificados y credenciales; todo lo anterior también en el **historial de git** y en los mensajes de commits y etiquetas, aunque ya lo hayas borrado |
-| **Revisa** | Puede estar bien, pero decide tú | Correos, teléfonos, DNI y NIE, IBAN, rutas tipo `/Users/tu-nombre`, correos personales en los commits, bases de datos, historiales de comandos o de agentes, contraseñas escritas en el código, tokens JWT, claves de prueba de Stripe y archivos de más de 50 MB |
+| **Bloquea** | No lo publiques así | Claves de Anthropic, OpenAI, OpenRouter, Google, Groq, xAI, Perplexity, ElevenLabs, Replicate, Hugging Face, Supabase, Vercel, Cloudflare, AWS, Stripe, GitHub, GitLab, npm, PyPI, Resend, SendGrid, Slack, Discord, Telegram, Notion y Linear; claves privadas y de carteras de criptomonedas; direcciones y cadenas de conexión de bases de datos con contraseña; archivos `.env`, certificados y credenciales; todo lo anterior también en el **historial de git** y en los mensajes de commits y etiquetas, aunque ya lo hayas borrado |
+| **Revisa** | Puede estar bien, pero decide tú | Correos, teléfonos, DNI y NIE, IBAN, rutas tipo `/Users/tu-nombre`, correos personales en los commits, bases de datos, historiales de comandos o de agentes, contraseñas escritas en el código, tokens JWT, claves de prueba de Stripe, archivos de texto de más de 5 MB (solo mira el principio) y archivos de más de 50 MB |
 | **Mejora** | No es peligroso, pero el repo queda mejor | Falta el README, la licencia o el `.gitignore` |
 
-Solo mira lo que se publicaría: si la carpeta es la raíz de un repo de git, respeta tu `.gitignore` y mira todas las ramas del historial. Si no lo es (una carpeta suelta o una subcarpeta de un repo), mira los archivos sin tener en cuenta `.gitignore` (menos `node_modules`, `dist`, `build` y similares), y te lo avisa.
+Solo mira lo que se publicaría: si la carpeta es la raíz de un repo de git, respeta tu `.gitignore` y mira todas las ramas y etiquetas del historial. Si no lo es (una carpeta suelta o una subcarpeta de un repo), mira los archivos sin tener en cuenta `.gitignore` (menos `node_modules`, `dist`, `build` y similares), y te lo avisa.
 
-Si no puede mirarlo todo (un clon sin el historial entero, un worktree, un repo dañado), no lo da por bueno: sale «Revisión incompleta» y te dice qué hacer.
+Si no puede mirarlo todo (un clon sin el historial entero, un worktree, un repo dañado, un archivo sin permiso de lectura), no lo da por bueno: sale «Revisión incompleta» y te dice qué hacer.
 
 ## Opciones
 
@@ -148,9 +148,11 @@ Mientras quede una clave en el historial, fallará en todos los pull requests: h
 - Que no avise de nada **no garantiza** que el repo esté limpio.
 - No arregla nada por ti ni reescribe el historial: te dice cómo hacerlo.
 - El DNI y el IBAN son los españoles; los teléfonos, españoles o con prefijo internacional.
-- No lee dentro de imágenes, PDF ni otros binarios, ni archivos de más de 1 MB. En el historial tampoco pasa del carácter 5.000 de una línea.
-- En el historial busca claves y archivos sensibles, no teléfonos ni correos de clientes.
-- Las contraseñas genéricas (`password = "..."`) solo saltan si parecen aleatorias; si contienen `123456`, `fake` o `your`, se toman por un ejemplo.
+- **Solo ve tu copia.** Si el repo ya está en GitHub en privado, allí puede haber ramas, pull requests o commits viejos que tu carpeta no tiene.
+- No lee dentro de imágenes, PDF ni otros binarios, ni los archivos de bloqueo de dependencias (`package-lock.json`, `poetry.lock` y similares).
+- En el historial busca claves, archivos sensibles y el correo de quien hizo cada commit; no teléfonos ni correos de clientes, ni los de un `Co-authored-by`. No mira el stash ni las notas de git, que un push normal no sube.
+- Las contraseñas genéricas (`password = "..."`) solo saltan si tienen 12 caracteres o más y parecen aleatorias; si contienen `123456`, `fake` o `your`, se toman por un ejemplo.
+- No ve claves codificadas en base64, partidas en trozos ni metidas en etiquetas XML (`<password>...</password>`).
 - Está pensado para revisar **tu** repo. Lee repos ajenos sin ejecutar nada de su configuración (hay tests de ello), pero no es una caja fuerte: para analizar código que no es tuyo, hazlo en un contenedor. Y no lances `python3 -m shipcheck` desde dentro de un repo ajeno: Python podría ejecutar código que hubiera allí. Usa el plugin o el comando instalado.
 
 ## Cómo está hecho
