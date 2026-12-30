@@ -23,7 +23,7 @@ python3 -m unittest discover -s tests -t .
 
 ## Añadir una regla
 
-1. Añade un `Rule` en `shipcheck/rules.py`. Lleva código, gravedad, título, expresión regular, **por qué importa** y **cómo se arregla**, escritos para alguien que no sabe de seguridad. Si es la clave de un servicio con prefijo propio, basta con una línea en `_SERVICES`. Si no, ponla antes de `clave-generica` (las reglas se aplican en orden). Si es un dato personal, márcala con `kind="personal"`: esas no se buscan en el historial.
+1. Añade un `Rule` en `shipcheck/rules.py`. Lleva código, gravedad, título, expresión regular, **por qué importa** y **cómo se arregla**, escritos para alguien que no sabe de seguridad. Si es la clave de un servicio con prefijo propio, basta con una línea en `_SERVICES`. Si no, ponla antes de `clave-generica` (las reglas se aplican en orden). En `needs` van, en minúsculas, los textos sin los que la regla no puede saltar. Si es un dato personal, márcala con `kind="personal"`: esas no se buscan en el historial.
 2. Añade un valor falso en `tests/fakes.py`, **montado por trozos** (`"sk_" + "live_" + "..."`), para que este repo no contenga nada con forma de clave real.
 3. Añade el caso en `tests/test_rules.py`: uno que salte y, si puede confundirse con algo normal, uno que no.
 4. Pasa los tests y ejecuta `python3 -m shipcheck .` sobre el propio repo: no debe salir nada en «bloquea».

@@ -26,7 +26,9 @@ _LOCKFILES = {
     "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "poetry.lock", "uv.lock",
     "Cargo.lock", "go.sum", "composer.lock", "Gemfile.lock", "Pipfile.lock",
 }
-_TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".dist", ".defaults")
+_TEMPLATE_SUFFIXES = tuple(
+    sep + word for sep in "._-" for word in ("example", "sample", "template", "dist", "defaults", "ejemplo")
+)
 # La clave de depuración de Android es pública y .env.vault va cifrado: están hechos para subirse.
 _HARMLESS_FILES = {"debug.keystore", ".env.vault"}
 
@@ -38,7 +40,8 @@ _SENSITIVE_FILES = (
         "Añádelo a .gitignore.",
     ),
     (
-        (".env", ".env.*", ".dev.vars", ".dev.vars.*"), BLOCK, "archivo-env", "Archivo .env (o .dev.vars)",
+        # También las copias: «.env copy», «.env-prod», «.env_old», «.env~».
+        (".env", ".env[-._ ~]*", ".dev.vars", ".dev.vars.*"), BLOCK, "archivo-env", "Archivo .env (o .dev.vars)",
         "Ahí viven tus claves. Si se sube, se suben todas a la vez.",
         "Añade «.env» a .gitignore y, si ya estaba añadido, quítalo con «git rm --cached .env». "
         "Para enseñar qué variables hacen falta, sube un .env.example sin valores.",
@@ -77,7 +80,7 @@ _SENSITIVE_FILES = (
         "Sácalo del repo y añádelo a .gitignore.",
     ),
     (
-        (".envrc", "*.env"), REVIEW, "archivo-variables", "Archivo con variables de entorno",
+        (".envrc", "*.env", "env.txt"), REVIEW, "archivo-variables", "Archivo con variables de entorno",
         "Suele ser el sitio donde se guardan las claves.",
         "Ábrelo: si lleva valores reales, sácalo del repo, añádelo a .gitignore y cambia las claves.",
     ),
@@ -311,9 +314,12 @@ def check_contents(root: str, files: Iterable[str], result: Result) -> Tuple[Lis
             except gitutil.GitError:
                 missing += 1
         if too_big or (blob is None and (data is None or text is not None)):
+            looked = "Solo se han mirado los primeros 5 MB" if text is not None else "No se ha mirado"
+            if blob is None and text is not None:
+                looked += " del archivo del disco, y nada de la versión distinta que tiene guardada git"
             findings.append(Finding(
                 "archivo-sin-mirar", REVIEW, "Archivo de más de 5 MB, sin mirar entero",
-                "Lo que haya después de los primeros 5 MB no se ha mirado: puede llevar claves o datos de clientes.",
+                looked + ": lo que falta puede llevar claves o datos de clientes.",
                 f"Ábrelo tú. Si está bien, añádelo a {IGNORE_FILE}; si lleva datos reales, sácalo del repo.",
                 path=path,
             ))
@@ -436,6 +442,17 @@ def check_history(
         )
 
     seen = set(tree_keys)
+    for name in gitutil.ref_names(root):
+        for hit in scan_line(name, kinds=("secret",)):
+            if hit.key not in seen:
+                seen.add(hit.key)
+                rule = hit.rule
+                yield Finding(
+                    rule.code, rule.severity, f"{rule.title}, en el nombre de una rama o etiqueta", rule.why,
+                    "Borra esa rama o etiqueta (también en GitHub, si ya la subiste). " + ROTATE,
+                    excerpt=hit.redacted, where="historial",
+                )
+
     for commit, line in gitutil.message_lines(root):
         for hit in _scan_long_line(line, kinds=("secret",)):
             if hit.key not in seen:
@@ -446,9 +463,18 @@ def check_history(
                     excerpt=hit.redacted, where="historial", commit=commit or None,
                 )
 
+    cut: Set[str] = set()
     for commit, path, line in gitutil.added_lines(root):
         if path.rsplit("/", 1)[-1] in _LOCKFILES or is_out(path):
             continue
+        if line.endswith(gitutil.CUT) and path not in cut:
+            cut.add(path)
+            yield Finding(
+                "archivo-sin-mirar", REVIEW, "Línea de más de 5 MB en el historial, sin mirar entera",
+                "Solo se han mirado sus primeros 5 MB: el resto puede llevar claves o datos de clientes.",
+                f"Ábrelo tú en ese commit. Si está bien, añádelo a {IGNORE_FILE}.",
+                path=path, where="historial", commit=commit,
+            )
         for hit in _secrets_in(line) if len(line) <= 200 else _scan_long_line(line, kinds=("secret",)):
             key = _fingerprint(hit, path)
             if key in seen:
@@ -500,10 +526,15 @@ def run(root: str, history: bool = True) -> Result:
                     )
                 for finding in check_history(root, files, keys, ignore, result):
                     findings.append(finding)
+        except gitutil.GitTimeout:
+            result.incomplete.append(
+                "git lleva 10 minutos sin responder al leer el historial, así que no se ha mirado entero. "
+                "Comprueba que «git log -p --all» termina en esta carpeta."
+            )
         except gitutil.GitError:
             result.incomplete.append(
-                "git ha fallado al leer el historial (o ha tardado más de 10 minutos), así que no se ha mirado "
-                "entero. Prueba «git fsck» y comprueba que tienes git 2.31 o posterior."
+                "git ha fallado al leer el historial, así que no se ha mirado entero. Prueba «git fsck» y "
+                "comprueba que tienes git 2.31 o posterior."
             )
     if result.files_ignored and not result.files_scanned:
         result.incomplete.append(f"{IGNORE_FILE} no deja ningún archivo por mirar.")

@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 from typing import IO, Dict, Iterator, List, Optional, Tuple
 
 # Leer un repo ajeno no debe ejecutar nada de su configuración (.git/config).
@@ -33,12 +34,17 @@ _ENV = {
 _ALL = ("--exclude=refs/stash", "--exclude=refs/notes/*", "--all")
 _LOG = ("log", *_ALL, "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
         "--diff-merges=first-parent")
-_TIMEOUT = 600  # segundos: un archivo especial (FIFO) puesto en el repo dejaría a git esperando siempre
+_TIMEOUT = 600  # segundos sin que git dé nada: un archivo especial (FIFO) en el repo lo dejaría esperando siempre
 _LINE_BYTES = 5_000_000  # de cada línea del historial, como de cada archivo, se miran 5 MB
+CUT = "\0"  # marca al final de una línea recortada: el contenido nunca lleva nulos, se quitan antes
 
 
 class GitError(Exception):
     """git ha terminado con error a mitad de una lectura."""
+
+
+class GitTimeout(GitError):
+    """git lleva _TIMEOUT segundos sin responder."""
 
 
 def _find_git(root: str) -> str:
@@ -83,11 +89,10 @@ def _capped_lines(stream: IO[bytes]) -> Iterator[bytes]:
         chunk = stream.readline(_LINE_BYTES)
         if not chunk:
             return
+        rest = chunk
+        while rest and not rest.endswith(b"\n"):  # tirar el resto de una línea demasiado larga
+            rest = stream.readline(_LINE_BYTES)
         yield chunk
-        while not chunk.endswith(b"\n"):  # tirar el resto de una línea demasiado larga
-            chunk = stream.readline(_LINE_BYTES)
-            if not chunk:
-                return
 
 
 def git_lines(root: str, *args: str) -> Iterator[str]:
@@ -101,18 +106,33 @@ def git_lines(root: str, *args: str) -> Iterator[str]:
         raise GitError(str(error)) from error
     assert process.stdout is not None
     finished = False
-    watchdog = threading.Timer(_TIMEOUT, process.kill)
-    watchdog.daemon = True
-    watchdog.start()
+    waiting_since: Optional[float] = time.monotonic()  # None mientras se revisa lo leído: ese rato no cuenta
+    done, timed_out = threading.Event(), threading.Event()
+
+    def watch() -> None:
+        while not done.wait(min(_TIMEOUT / 4, 5)):
+            since = waiting_since
+            if since is not None and time.monotonic() - since > _TIMEOUT:
+                timed_out.set()
+                process.kill()
+                return
+
+    threading.Thread(target=watch, daemon=True).start()
     try:
         for raw in _capped_lines(process.stdout):
+            waiting_since = None
+            cut = CUT if len(raw) >= _LINE_BYTES and not raw.endswith(b"\n") else ""
             # Sin los bytes nulos, un archivo UTF-16 (lo que guarda PowerShell) se lee como texto normal.
-            yield raw.replace(b"\0", b"").decode("utf-8", errors="replace").rstrip("\n")
+            yield raw.replace(b"\0", b"").decode("utf-8", errors="replace").rstrip("\n") + cut
+            waiting_since = time.monotonic()
         finished = True
     finally:
-        watchdog.cancel()
+        done.set()
         process.stdout.close()
-        if process.wait() != 0 and finished:
+        code = process.wait()
+        if timed_out.is_set():
+            raise GitTimeout(f"git {args[0]} no responde")
+        if code != 0 and finished:
             raise GitError(f"git {args[0]} ha terminado con el código {process.returncode}")
 
 
@@ -207,6 +227,11 @@ def tagger_emails(root: str) -> Iterator[str]:
     for line in git_lines(root, "for-each-ref", "--format=%(taggeremail)", "refs/tags"):
         if line:
             yield line.strip("<>")
+
+
+def ref_names(root: str) -> Iterator[str]:
+    """Los nombres de las ramas y etiquetas, que también se publican."""
+    return git_lines(root, "for-each-ref", "--format=%(refname)")
 
 
 _ESCAPE = re.compile(r'\\([0-7]{3}|.)')

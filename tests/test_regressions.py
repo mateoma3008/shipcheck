@@ -14,7 +14,7 @@ from unittest import mock
 from shipcheck import gitutil
 from shipcheck.checks import is_ignored, run
 from shipcheck.cli import main
-from shipcheck.rules import BLOCK, IMPROVE, MAX_LINE, REVIEW, redact_email, scan_line
+from shipcheck.rules import BLOCK, IMPROVE, MAX_LINE, REVIEW, RULES, redact_email, scan_line
 from tests import fakes
 from tests.test_checks import GIT, TempDir
 
@@ -359,6 +359,11 @@ class ServiceKeys(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual(codes(line), [])
 
+    def test_every_secret_rule_has_a_quick_filter(self):
+        # Sin «needs», cada despliegue con JavaScript minificado suma segundos al mirar el historial.
+        self.assertEqual([rule.title for rule in RULES if rule.kind == "secret" and not rule.needs], [])
+        self.assertEqual([text for rule in RULES for text in rule.needs if text != text.lower()], [])
+
     def test_no_rule_takes_too_long_on_hostile_lines(self):
         for piece in ("SECRET", "a.", "eyJa.", "a@a.", "://a:", "token ", "6 ", "password=", "private_key ", "-", "&key="):
             line = (piece * MAX_LINE)[:MAX_LINE]
@@ -497,6 +502,7 @@ class FormatsMissedBefore(unittest.TestCase):
             "postgres://admin:" + "MiPassw0rd2024" + "@db.interna/app", "postgres://admin:" + "*7mQ2vLp9R" + "@db.interna/app",
             "postgres://admin:" + "Zk9Qw2Lr8Tn4" + "@${DB_HOST}:5432/app",
             "postgres://admin:" + "Zk9Qw2Lr8Tn4" + "@[2001:db8::1]:5432/app",
+            "mongodb+srv://ana:" + "Password2024!" + "@cluster0.ab1cd.mongodb.net", "postgres://ana:" + "mipassword1" + "@db.io/x",
         ))
 
     def test_slack_session_and_refresh_tokens(self):
@@ -513,6 +519,60 @@ class FormatsMissedBefore(unittest.TestCase):
             f"DB_PASSWORD={value}", f"  adminPassword: {value}", f"CONTRASEÑA={value}",
         ))
 
+    def test_a_secret_name_next_to_a_random_value(self):
+        key, password = fakes.RANDOM[:32], "Zk9Qw2Lr8Tn4"
+        self.assert_found("clave-generica", (
+            f'os.environ["MI_API_KEY"] = "{key}"', f"$config['password'] = '{password}';",
+            f'auth: {{ user: "tienda", pass: "{password}" }}', f"DB_PASS={password}", f"DB_PWD={password}",
+            f"CLAVE={key}", f'      - "API_TOKEN={key}"', f"POSTGRES_PASSWORD: ${{POSTGRES_PASSWORD:-{password}}}",
+            f'const apiKey = process.env.API_KEY || "{key}";', f'token = os.getenv("API_TOKEN", "{key}")',
+            f"ENV NODE_ENV=production API_KEY={key}", f"docker run -e API_KEY={key} -p 80:80 app",
+            f"$ export API_KEY={key}", f"API_KEY={key} npm start", f"setx API_KEY {key}", f"deploy --token {key}",
+            f'curl -H "X-Api-Key: {key}" https://api.tienda.io', f'#define API_KEY "{key}"',
+            f'char password[] = "{password}";', f'const API_KEY: &str = "{key}";', f'<add key="ApiKey" value="{key}" />',
+            f"| API_KEY | {key} |", f"**API_KEY:** {key}", f"La contraseña es {password}",
+            f"API_KEY={key};", f"API_KEY={key},", f"MYSQL_PASSWD={password}", f"ACCESS_KEY={key}", f"private_key: {key}",
+            f"STRIPE_KEY={key}", f"accessKey: {key}", f'privateKey: "{key}"', 'password = "hT7mKq2hWx9K"',  # 12 caracteres aleatorios con dos repetidos
+        ))
+        self.assert_found("token-peticion", (f"curl -u admin:{password} https://api.tienda.io",))
+        for line in ("curl -u $USER:$PASS https://x.io", "curl -u admin:admin https://x.io", "curl -u user:password x.io"):
+            self.assertEqual(codes(line), [])
+
+    def test_aws_secret_in_php_and_openssh_key_in_one_line(self):
+        self.assert_found("clave-aws", (f"'secret_access_key' => '{fakes.AWS_SECRET}',", f"aws_secret = {fakes.AWS_SECRET}"))
+        header = fakes.PRIVATE_KEY.replace("RSA", "OPENSSH")
+        self.assert_found("clave-privada", (f'KEY="{header} b3BlbnNzaC1rZXktdjEAAAAA"',))
+
+    def test_connection_strings_in_unusual_shapes(self):
+        password = "Zk9Qw2Lr8Tn4"
+        self.assert_found("cadena-conexion", (
+            f"Endpoint=sb://x.servicebus.windows.net/;SharedAccessKeyName=Root;SharedAccessKey={fakes.RANDOM[:43]}=",
+            f'"Server=db.interna,1433;Database=app;Password={password}"',
+            f"Server = db.interna; User Id = sa; Password = {password};", f"User = sa; Password = {password};",
+            f"Password={password};Server=db.interna;User Id=sa;", f"Pwd={password};Uid=sa;Server=db.interna",
+            "Server=db.interna;User Id=sa;Password=" + "Zk9(Qw2)Lr8Tn4;",
+            "Server=tienda2024.database.windows.net;User Id=admin;Password=" + "tienda2024;",
+        ))
+        for line in (
+            "const server=net(1);var pwd=process.cwd()", "let password=leer(1); const server=crear()",
+            "user = a; password = generar(1);", "String user = u; String password = this.pass;",
+            "WHERE user = :user AND password = :password", "Server=db.example.com;User Id=sa;Password=" + password,
+        ):
+            with self.subTest(line=line):
+                self.assertNotIn("cadena-conexion", codes(line))
+
+    def test_localhost_is_a_warning_and_never_blocks(self):
+        self.assert_found("clave-local", (
+            'curl "http://localhost:3000/login?user=test&password=' + 'test123"', "Server=localhost;Uid=root;Pwd=" + "1234;",
+            "mysql://root:" + "Zk9Qw2Lr8Tn4" + "@127.0.0.1/app",
+        ))
+        hit, = scan_line("Server=localhost;Uid=root;Pwd=" + "1234;")
+        self.assertEqual(hit.rule.severity, REVIEW)
+
+    def test_discord_webhook_addresses(self):
+        for start in ("canary.discord.com/api", "ptb.discord.com/api", "discord.com/api/v10"):
+            self.assert_found("webhook-chat", (f"https://{start}/webhooks/123456789012345678/{fakes.RANDOM}",))
+
     def test_basic_authorization_header(self):
         self.assert_found("token-peticion", (f"Authorization: Basic {fakes.RANDOM[:30]}==",))
         self.assertEqual(codes("a basic understanding-of-the-subject"), [])
@@ -528,7 +588,11 @@ class NoisyInNormalRepos(unittest.TestCase):
             'const TOKEN_STRINGS = "[A-Za-z0-9._~+/-]+=*";', "  apiKey: arguments_[0],", "x.NMTOKEN = ed5.NMTOKEN_RE;",
             "exports.TokensV4PagePaginationArray = TokensV4PagePaginationArray;", "tokenizer: BertTokenizerFast2",
             "SSH_PRIVATE_KEY_PATH=~/.ssh/id_ed25519", 'contrasena = "Contraseña_incorrecta_2"',
-            'ENV PATH="/home/linuxbrew/.linuxbrew/bin:${PATH}"',
+            'ENV PATH="/home/linuxbrew/.linuxbrew/bin:${PATH}"', "'password' => 'required|string|min:8|confirmed',",
+            "last_token = tokens[idx1]", "Token::UnicodeProperty::Age_V1_9_3 = T", "const userPassword = getPasswordR3R4(opt)",
+            "TokensV4 = service_tokens_1.ServiceTokensV4PagePaginationArray;", '"tokens": "sha512-2kx1Q0Bz3uXy9AbCdEfGhIjK"',
+            "postgresql://user:mypassword@localhost/db", "postgres://user:password123@localhost/db", "postgres://user:db_password@db.interna/app", "password: '#{tk2.inspect}'",
+            "paths: ['user.password', 'data[0].secret2']", "META_KEY]: ClientCapabilities2026Schema,", "password: bcrypt.hashSync1", "if(t[o-1].token===r.token-1&&t[r.e]);",
         ):
             with self.subTest(line=line):
                 self.assertEqual(codes(line), [])
@@ -561,6 +625,16 @@ class NotReadBefore(TempDir):
         with mock.patch("shipcheck.checks.MAX_FILE_BYTES", 1000):
             findings = [(f.code, f.path) for f in run(self.root).findings]
         self.assertEqual(findings, [("archivo-sin-mirar", "datos.csv")])
+
+    def test_copies_of_env_files(self):
+        for name, expected in (
+            (".env copy", BLOCK), (".env-prod", BLOCK), (".env~", BLOCK), (".env_old", BLOCK), ("env.txt", REVIEW),
+            (".env-example", None), (".env.local.example", None), (".environment", None),
+        ):
+            with self.subTest(name=name):
+                self.write(name, "DEBUG=1\n")
+                self.assertEqual([f.severity for f in run(self.root).findings], [expected] if expected else [])
+                os.unlink(os.path.join(self.root, name))
 
     @unittest.skipIf(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0, "necesita permisos de Unix")
     def test_unreadable_file_or_folder_is_not_ready(self):
@@ -680,6 +754,37 @@ class HiddenHistory(TempDir):
         self.leak("app.min.js", "a " * MAX_LINE * 5 + fakes.AWS)
         self.assertEqual(self.found(), ["clave-aws"])
 
+    def test_name_of_a_branch(self):
+        self.commit_all("uno")
+        self.git("branch", "prueba-" + fakes.GITHUB)
+        found = [f for f in run(self.root).findings if f.severity == BLOCK]
+        self.assertEqual([f.code for f in found], ["token-github"])
+        self.assertIn("rama", found[0].title)
+
+    def test_huge_line_is_named(self):
+        self.leak("datos.txt", "a b " * 5000 + "\n")
+        with mock.patch("shipcheck.gitutil._LINE_BYTES", 1000):
+            found = [(f.code, f.path) for f in run(self.root).findings if f.code != "correo-commits"]
+        self.assertEqual(found, [("archivo-sin-mirar", "datos.txt")])
+
+    def test_time_limit_only_counts_while_waiting_for_git(self):
+        self.leak()
+        with mock.patch("shipcheck.gitutil._TIMEOUT", 0.2):
+            for _ in gitutil.added_lines(self.root):
+                time.sleep(0.5)  # revisar cada línea tarda más que el límite, pero git responde
+
+    @unittest.skipIf(os.name == "nt", "usa un script de shell")
+    def test_git_that_never_answers(self):
+        self.commit_all()
+        with tempfile.TemporaryDirectory() as folder:
+            fake = os.path.join(folder, "git")
+            with open(fake, "w") as handle:
+                handle.write("#!/bin/sh\nexec sleep 20\n")
+            os.chmod(fake, 0o755)
+            with mock.patch("shipcheck.gitutil._TIMEOUT", 0.2), mock.patch("shipcheck.gitutil._find_git", return_value=fake):
+                with self.assertRaises(gitutil.GitTimeout):
+                    list(gitutil.git_lines(self.root, "log"))
+
     def test_personal_email_only_in_a_tag(self):
         noreply = "1+x" + "@users.noreply.github.com"
         self.git("add", ".")
@@ -700,6 +805,15 @@ class HiddenHistory(TempDir):
         self.assertEqual([(f.code, f.where) for f in run(self.root).findings], [("clave-aws", "indice")])
         os.unlink(os.path.join(self.root, "a.js"))
         self.assertEqual(self.found(), ["clave-aws"])
+
+    def test_big_file_only_in_the_index_says_what_was_not_read(self):
+        self.write("a.csv", "a,b\n" * 1000)
+        self.git("add", ".")
+        self.write("a.csv", "a,b\n")
+        with mock.patch("shipcheck.checks.MAX_FILE_BYTES", 1000):
+            finding, = run(self.root).findings
+        self.assertEqual((finding.code, finding.path), ("archivo-sin-mirar", "a.csv"))
+        self.assertIn("nada de la versión", finding.why)
 
     def test_windows_line_endings_are_not_a_difference(self):
         self.assertFalse(gitutil.same_blob(b"a\r\n", self.git("hash-object", "LICENSE")))
