@@ -66,10 +66,10 @@ Si algo impide mirarlo todo (git falla, el clon es superficial, el `.git` es pre
 Cada regla es un `Rule` con: código, gravedad, título, expresión regular, grupo que contiene el dato, validador opcional, porqué y arreglo.
 
 - **Claves con formato conocido** (`_SERVICES` y las reglas con nombre propio): se reconocen por su prefijo, con muy pocos falsos avisos.
-- **Cadenas de conexión** (`Server=…;Password=…`, `AccountKey=…`, `jdbc:…&password=…`): bloquean, igual que una URL con contraseña.
+- **Cadenas de conexión** (`Server=…;Password=…`, `AccountKey=…`, `jdbc:…&password=…`): bloquean, igual que una URL con contraseña. Si el servidor es `localhost`, solo es un aviso de «revisa».
 - **Tokens de Supabase**: se lee el rol que llevan dentro. `service_role` bloquea; `anon` es pública por diseño y no avisa.
-- **Clave genérica** (`password = "..."`, `API_KEY=...`): solo salta si el valor mezcla letras y números con entropía alta (parece aleatorio), no es una ristra de palabras (`color-brand-500`) y no es un valor de ejemplo ni una referencia (`process.env…`).
-- **Valores de ejemplo**: en la regla genérica se descarta lo que contenga `example`, `your`, `xxxx`, `changeme`, `fake`, `dummy`, `123456`, `<...>` o `${...}`, entre otros. En las claves con formato conocido, solo los ejemplos evidentes (`EXAMPLE`, `xxxxxx`) y lo que no parece aleatorio. En las URL y cadenas de conexión, las contraseñas de tutorial (`postgres:postgres`, `[YOUR-PASSWORD]`, `$VARIABLE`) y los servidores `example.com`.
+- **Clave genérica** (`password = "..."`, `API_KEY=...`, `docker run -e API_KEY=...`, `process.env.API_KEY || "..."`): un nombre que contiene `password`, `pass`, `secret`, `token`, `api_key`, `_key`… y, justo al lado, un valor con pinta de clave. Son dos patrones, con comillas y sin ellas. Solo salta si el valor mezcla letras y números con entropía alta (parece aleatorio), no es una ristra de palabras (`color-brand-500`) y no es un valor de ejemplo ni una referencia (`process.env…`).
+- **Valores de ejemplo**: en la regla genérica se descarta lo que contenga `example`, `your`, `xxxx`, `changeme`, `fake`, `dummy`, `123456`, `<...>` o `${...}`, entre otros. En las claves con formato conocido, solo los ejemplos evidentes (`EXAMPLE`, `xxxxxx`) y lo que no parece aleatorio. En las URL y cadenas de conexión, las contraseñas de tutorial (`postgres:postgres`, `[YOUR-PASSWORD]`, `$VARIABLE`) y los servidores que acaban en `example` o `ejemplo` más una terminación (`db.example.com`, `ejemplo.es`). Una contraseña como `Password2024!` solo cuenta como ejemplo si el servidor es local o no tiene dominio.
 - **Datos personales**: correos (se excluyen `noreply` y dominios de ejemplo), teléfonos españoles o con prefijo internacional, DNI y NIE (con la letra comprobada), IBAN español (con el dígito de control comprobado) y rutas tipo `/Users/nombre`.
 
 Las reglas se aplican en orden y cada trozo de línea es de la primera que lo reclama: una clave de Stripe dentro de `api_key = "..."` da un solo aviso, y la contraseña de una URL no se confunde con un correo.
@@ -78,7 +78,7 @@ Las reglas se aplican en orden y cada trozo de línea es de la primera que lo re
 
 Borrar una clave en un commit nuevo no la quita: sigue en el historial. Por eso se mira:
 
-1. **Mensajes de commits y etiquetas**: solo las reglas de claves.
+1. **Mensajes de commits y etiquetas, y nombres de ramas y etiquetas**: solo las reglas de claves.
 2. **Correos de autor, de quien hizo el commit y de quien creó cada etiqueta**: si no son `noreply`, se avisa con el número de commits.
 3. **Claves en líneas añadidas** (`git log -p --unified=0`, incluidas las que entran al resolver un merge): se leen en streaming, sin cargar el historial en memoria. La ruta de cada archivo se toma solo de la cabecera del diff, nunca del contenido, para que una línea que empiece por `++` no esconda lo que viene detrás. Solo se aplican las reglas de claves, no las de datos personales, para no llenar la salida de ruido. Una clave que ya se avisó en los archivos actuales no se repite.
 4. **Archivos sensibles que existieron** (`git log --diff-filter=A --name-only --no-renames`): un `.env` o una base de datos borrados siguen siendo descargables.
@@ -92,9 +92,10 @@ Si `git` falla a mitad, se conserva lo encontrado hasta ahí y la revisión sale
 - `git` se llama siempre con lista de argumentos, nunca a través de una shell.
 - Se desactivan `core.fsmonitor`, los diffs externos, `textconv`, la verificación de firmas (`log.showSignature`), los diffs de submódulos y la descarga perezosa de clones parciales: son las formas conocidas en que el `.git/config` de un repo ajeno puede ejecutar programas al leerlo. Hay tests que lo comprueban con repos trampa.
 - Tampoco pueden esconder historial: se ignoran `git replace`, los «grafts», el `commit-graph`, `log.showRoot` y los atributos `binary` y `-diff`. Las variables `GIT_*` heredadas se quitan.
-- `git` se busca en las rutas absolutas del `PATH`, nunca en la carpeta que se revisa, y tiene un tope de 10 minutos por llamada.
+- `git` se busca en las rutas absolutas del `PATH`, nunca en la carpeta que se revisa, y se corta si pasa 10 minutos sin dar ninguna respuesta. El tiempo que shipcheck tarda en revisar lo leído no cuenta.
 - No se siguen enlaces simbólicos ni un `.git` que lea de otro sitio (redirigido, con enlaces dentro, `commondir` o `alternates`): se acabaría enseñando otro repo.
-- Las líneas de más de 5.000 caracteres se miran por trozos y hasta 5 MB, y se saltan los tramos de base64 seguido (las imágenes de un notebook), para que un archivo minificado o una línea de cientos de megas no disparen el tiempo ni la memoria.
+- Cada regla de claves lleva en `needs` los textos sin los que no puede saltar (`akia`, `://`, `token`…). Buscarlos cuesta mucho menos que la expresión regular, y es lo que hace soportable un historial con JavaScript minificado en cada despliegue.
+- Las líneas de más de 20.000 caracteres se miran por trozos y hasta 5 MB (si hay más, se avisa), y se saltan los tramos de base64 seguido (las imágenes de un notebook), para que un archivo minificado o una línea de cientos de megas no disparen el tiempo ni la memoria.
 - La salida (texto y JSON) solo contiene el dato tapado, también cuando está en el nombre de un archivo. Del JSON se quita la ruta de la carpeta. La huella que se usa para no repetir avisos es un hash y no sale del proceso.
 - En la salida de texto, los caracteres de control e invisibles se sustituyen por `?`, y se separan `::` y `##[`: un archivo con un salto de línea en el nombre no puede pintar un «✔ Listo para publicar» falso ni órdenes para GitHub Actions.
 
@@ -104,7 +105,7 @@ Si `git` falla a mitad, se conserva lo encontrado hasta ahí y la revisión sale
 - El DNI y el IBAN son solo los españoles; los teléfonos, españoles o con prefijo internacional.
 - El tiempo de mirar el historial crece con su tamaño: un historial hostil de gigas tardará minutos.
 - No lee dentro de binarios, PDF ni imágenes, ni los archivos de bloqueo.
-- En repos con decenas de miles de commits, mirar el historial tarda (el de Homebrew, con 54.000, unos 2 minutos); `--no-history` lo salta.
+- En repos con decenas de miles de commits, mirar el historial tarda (el de Homebrew, con 54.000, algo más de 1 minuto); `--no-history` lo salta.
 - `.shipcheckignore` funciona por ruta, no por línea.
 
 ## Tests
