@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import os
+import re
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from fnmatch import fnmatch, fnmatchcase
-from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple
+from functools import lru_cache
+from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 from . import gitutil
 from .rules import (
@@ -13,7 +15,7 @@ from .rules import (
     scan_line,
 )
 
-MAX_FILE_BYTES = 1_000_000
+MAX_FILE_BYTES = 5_000_000  # unos 5 segundos por archivo
 BIG_FILE_BYTES = 50_000_000
 IGNORE_FILE = ".shipcheckignore"
 MAX_IGNORE_BYTES = 64_000
@@ -115,7 +117,8 @@ class Result:
     findings: List[Finding] = field(default_factory=list)
     is_git: bool = False
     files_scanned: int = 0
-    files_skipped: int = 0  # binarios, enormes o ilegibles
+    files_skipped: int = 0  # binarios
+    unreadable: List[str] = field(default_factory=list)  # archivos y carpetas sin permiso de lectura
     files_ignored: int = 0  # excluidos por .shipcheckignore
     history_ignored: int = 0  # ídem, archivos que solo están en el historial
     commits: int = 0
@@ -152,19 +155,19 @@ def is_ignored(path: str, patterns: Iterable[str]) -> bool:
     return False
 
 
-def _walk(root: str) -> List[str]:
+def _walk(root: str, unreadable: List[str]) -> List[str]:
     found = []
-    for folder, dirs, names in os.walk(root):
+    for folder, dirs, names in os.walk(root, onerror=lambda e: unreadable.append(os.path.relpath(e.filename, root))):
         dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
         for name in names:
             found.append(os.path.relpath(os.path.join(folder, name), root).replace(os.sep, "/"))
     return sorted(found)
 
 
-def list_files(root: str) -> Tuple[List[str], bool]:
-    """(archivos que se publicarían, si la carpeta es un repo de git)."""
+def list_files(root: str, unreadable: List[str]) -> Tuple[List[str], bool]:
+    """(archivos que se publicarían, si la carpeta es un repo de git). Apunta las carpetas que no puede abrir."""
     files = gitutil.publishable_files(root) if gitutil.is_repo_root(root) else None
-    return (files, True) if files is not None else (_walk(root), False)
+    return (files, True) if files is not None else (_walk(root, unreadable), False)
 
 
 # --- comprobaciones --------------------------------------------------------
@@ -196,24 +199,43 @@ def check_filenames(files: Iterable[str]) -> List[Finding]:
     return findings
 
 
+_CONTROL = re.compile(rb"[\x01-\x08\x0e-\x1a\x1c-\x1f]")
+
+
 def _decode(data: bytes) -> Optional[str]:
     """El texto de un archivo, o None si es binario."""
     if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
         return data.decode("utf-16", errors="replace")  # lo que guarda PowerShell en Windows
-    if b"\0" in data[:8192]:
-        return None
+    head = data[:8192]
+    if b"\0" in head:
+        # Un binario lleva, además de nulos, muchos caracteres de control. Si no, es texto: UTF-16 sin
+        # su marca inicial o un log con un nulo suelto.
+        if len(_CONTROL.findall(head)) * 100 > len(head):
+            return None
+        data = data.replace(b"\0", b"")
     return data.decode("utf-8", errors="replace")
 
 
-def _scan_long_line(line: str) -> Iterator[Hit]:
+_BASE64 = re.compile(r"[A-Za-z0-9+/=\\]{%d}" % MAX_LINE)
+
+
+def _scan_long_line(line: str, kinds: Sequence[str] = ("secret", "personal")) -> Iterator[Hit]:
     """Como scan_line, pero por trozos: así se ve también el final de un archivo minificado."""
     step = MAX_LINE - _OVERLAP
     for start in range(0, max(len(line) - _OVERLAP, 1), step):
         chunk = line[start:start + MAX_LINE]
+        if _BASE64.match(chunk):
+            continue  # el interior de una imagen (p. ej. en un notebook): sin separadores no hay clave que ver
         is_last = start + MAX_LINE >= len(line)
-        for hit in scan_line(chunk):
+        for hit in scan_line(chunk, kinds):
             if is_last or not chunk.endswith(hit.raw):  # partido por el corte: sale entero en el siguiente
                 yield hit
+
+
+@lru_cache(maxsize=100_000)
+def _secrets_in(line: str) -> Tuple[Hit, ...]:
+    """Las claves de una línea corta. En un historial la misma línea sale muchas veces: así tarda la mitad."""
+    return tuple(scan_line(line, kinds=("secret",)))
 
 
 def _fingerprint(hit: Hit, path: str) -> str:
@@ -233,7 +255,10 @@ def _scan_text(text: str, path: str) -> Iterator[Tuple[int, Hit, str]]:
 
 
 def _read(root: str, real_root: str, path: str, result: Result) -> Optional[bytes]:
-    """Contenido de un archivo normal que cuelga de `root`, o None si no se puede o no se debe leer."""
+    """Contenido de un archivo normal que cuelga de `root`, o None si no se puede o no se debe leer.
+
+    Si pasa de MAX_FILE_BYTES, solo el principio (y un byte más, para que se note).
+    """
     full = os.path.join(root, path)
     if os.path.islink(full) or not os.path.isfile(full):
         return None
@@ -243,13 +268,11 @@ def _read(root: str, real_root: str, path: str, result: Result) -> Optional[byte
     except ValueError:
         return None  # Windows: apunta a otra unidad
     try:
-        if os.path.getsize(full) <= MAX_FILE_BYTES:
-            with open(full, "rb") as handle:
-                return handle.read()
+        with open(full, "rb") as handle:
+            return handle.read(MAX_FILE_BYTES + 1)
     except OSError:
-        pass
-    result.files_skipped += 1
-    return None
+        result.unreadable.append(path)
+        return None
 
 
 def check_contents(root: str, files: Iterable[str], result: Result) -> Tuple[List[Finding], Set[str]]:
@@ -258,14 +281,14 @@ def check_contents(root: str, files: Iterable[str], result: Result) -> Tuple[Lis
     keys: Set[str] = set()
     real_root = os.path.realpath(root)
     staged = gitutil.staged_blobs(root) if result.is_git else {}
-    unreadable = 0
+    missing = 0
     for path in files:
         if path.rsplit("/", 1)[-1] in _LOCKFILES:
             continue
         here: Set[str] = set()
-        skipped_before = result.files_skipped
         data = _read(root, real_root, path, result)
         text = None if data is None else _decode(data)
+        too_big = text is not None and len(data or b"") > MAX_FILE_BYTES
         if text is not None:
             result.files_scanned += 1
             for number, hit, key in _scan_text(text, path):
@@ -281,15 +304,19 @@ def check_contents(root: str, files: Iterable[str], result: Result) -> Tuple[Lis
 
         # Lo que se publica es lo que hay en git, que puede no ser lo que hay en el disco.
         sha = staged.get(path)
-        if sha is None or (data is not None and gitutil.same_blob(data, sha)):
-            continue
-        try:
-            blob = gitutil.read_blob(root, sha, MAX_FILE_BYTES)
-        except gitutil.GitError:
-            unreadable += 1
-            continue
-        if blob is None and result.files_skipped == skipped_before:
-            result.files_skipped += 1
+        blob: Optional[bytes] = b""
+        if sha is not None and (data is None or not gitutil.same_blob(data, sha)):
+            try:
+                blob = gitutil.read_blob(root, sha, MAX_FILE_BYTES)
+            except gitutil.GitError:
+                missing += 1
+        if too_big or (blob is None and (data is None or text is not None)):
+            findings.append(Finding(
+                "archivo-sin-mirar", REVIEW, "Archivo de más de 5 MB, sin mirar entero",
+                "Lo que haya después de los primeros 5 MB no se ha mirado: puede llevar claves o datos de clientes.",
+                f"Ábrelo tú. Si está bien, añádelo a {IGNORE_FILE}; si lleva datos reales, sácalo del repo.",
+                path=path,
+            ))
         for _, hit, key in _scan_text(_decode(blob or b"") or "", path):
             if key not in here:
                 rule = hit.rule
@@ -299,9 +326,9 @@ def check_contents(root: str, files: Iterable[str], result: Result) -> Tuple[Lis
                     "antes del próximo commit. " + rule.fix,
                     path=path, excerpt=hit.redacted, where="indice",
                 ))
-    if unreadable:
+    if missing:
         result.incomplete.append(
-            f"a git le falta el contenido de {unreadable} archivo{'' if unreadable == 1 else 's'} (¿un clon parcial "
+            f"a git le falta el contenido de {missing} archivo{'' if missing == 1 else 's'} (¿un clon parcial "
             "o un repo dañado?). Revisa un clon completo."
         )
     return findings, keys
@@ -369,6 +396,9 @@ def check_history(
 ) -> Iterator[Finding]:
     """Avisos del historial, según salen: si git falla a mitad, los anteriores no se pierden."""
     emails = Counter(e for e in gitutil.author_emails(root) if not is_public_email(e))
+    for email in gitutil.tagger_emails(root):
+        if not is_public_email(email):
+            emails.setdefault(email, 0)
     for email, uses in sorted(emails.items()):
         yield Finding(
             "correo-commits", REVIEW, "Correo personal en los commits",
@@ -376,7 +406,9 @@ def check_history(
             "Para los próximos commits: en GitHub → Settings → Emails, activa «Keep my email addresses "
             "private» y pon ese correo con «git config user.email». Para los commits ya hechos hay que "
             "reescribir el historial o publicar desde un repo nuevo.",
-            excerpt=f"{redact_email(email)} · en {uses} commit{'' if uses == 1 else 's'}", where="historial",
+            excerpt=f"{redact_email(email)} · en "
+                    + (f"{uses} commit{'' if uses == 1 else 's'}" if uses else "una etiqueta"),
+            where="historial",
         )
 
     current = set(files)
@@ -392,12 +424,12 @@ def check_history(
     reported: Set[str] = set()
     for path in gitutil.files_ever_added(root):
         entry = _sensitive_match(path)
-        if not entry or entry[1] != BLOCK or path in current or path in reported or is_out(path):
+        if not entry or entry[1] == IMPROVE or path in current or path in reported or is_out(path):
             continue
         reported.add(path)
         yield Finding(
-            entry[2], BLOCK, f"{entry[3]}, borrado pero en el historial",
-            "Aunque ya no esté, cualquiera puede recuperarlo de los commits antiguos.",
+            entry[2], entry[1], f"{entry[3]}: ya no está, pero sigue en el historial",
+            "Aunque lo hayas borrado, cualquiera puede recuperarlo de los commits antiguos.",
             "Cambia todas las claves que tuviera. Para que desaparezca, reescribe el historial con "
             "git filter-repo o publica desde un repo nuevo sin historial.",
             path=path, where="historial",
@@ -405,7 +437,7 @@ def check_history(
 
     seen = set(tree_keys)
     for commit, line in gitutil.message_lines(root):
-        for hit in scan_line(line, kinds=("secret",)):
+        for hit in _scan_long_line(line, kinds=("secret",)):
             if hit.key not in seen:
                 seen.add(hit.key)
                 rule = hit.rule
@@ -417,7 +449,7 @@ def check_history(
     for commit, path, line in gitutil.added_lines(root):
         if path.rsplit("/", 1)[-1] in _LOCKFILES or is_out(path):
             continue
-        for hit in scan_line(line, kinds=("secret",)):
+        for hit in _secrets_in(line) if len(line) <= 200 else _scan_long_line(line, kinds=("secret",)):
             key = _fingerprint(hit, path)
             if key in seen:
                 continue
@@ -433,7 +465,7 @@ def run(root: str, history: bool = True) -> Result:
     """Ejecuta todas las comprobaciones sobre `root`."""
     result = Result(root=root)
     ignore = load_ignore(root)
-    all_files, result.is_git = list_files(root)
+    all_files, result.is_git = list_files(root, result.unreadable)
     files = [path for path in all_files if not is_ignored(path, ignore)]
     result.files_ignored = len(all_files) - len(files)
 
@@ -441,6 +473,10 @@ def run(root: str, history: bool = True) -> Result:
     content, keys = check_contents(root, files, result)
     findings += content
     findings += check_basics(root, all_files)
+    if result.unreadable:
+        names = ", ".join(f"«{redact_path(path)}»" for path in result.unreadable[:5])
+        more = f" y {len(result.unreadable) - 5} más" if len(result.unreadable) > 5 else ""
+        result.incomplete.append(f"no tengo permiso para leer {names}{more}. Dame permiso o sácalo de la carpeta.")
 
     if not result.is_git:
         if os.path.lexists(os.path.join(root, ".git")):
@@ -466,8 +502,8 @@ def run(root: str, history: bool = True) -> Result:
                     findings.append(finding)
         except gitutil.GitError:
             result.incomplete.append(
-                "git ha fallado al leer el historial, así que no se ha mirado entero. Prueba «git fsck» y "
-                "comprueba que tienes git 2.31 o posterior."
+                "git ha fallado al leer el historial (o ha tardado más de 10 minutos), así que no se ha mirado "
+                "entero. Prueba «git fsck» y comprueba que tienes git 2.31 o posterior."
             )
     if result.files_ignored and not result.files_scanned:
         result.incomplete.append(f"{IGNORE_FILE} no deja ningún archivo por mirar.")

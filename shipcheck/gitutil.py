@@ -8,8 +8,6 @@ import subprocess
 import threading
 from typing import IO, Dict, Iterator, List, Optional, Tuple
 
-from .rules import MAX_LINE
-
 # Leer un repo ajeno no debe ejecutar nada de su configuración (.git/config).
 _SAFE = [
     "-c", "core.fsmonitor=false",
@@ -36,7 +34,7 @@ _ALL = ("--exclude=refs/stash", "--exclude=refs/notes/*", "--all")
 _LOG = ("log", *_ALL, "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
         "--diff-merges=first-parent")
 _TIMEOUT = 600  # segundos: un archivo especial (FIFO) puesto en el repo dejaría a git esperando siempre
-_LINE_BYTES = MAX_LINE * 4  # un carácter UTF-8 ocupa 4 bytes como mucho
+_LINE_BYTES = 5_000_000  # de cada línea del historial, como de cada archivo, se miran 5 MB
 
 
 class GitError(Exception):
@@ -202,6 +200,13 @@ def author_emails(root: str) -> Iterator[str]:
     """Los correos de cada commit (autor y «committer»), una vez por commit."""
     for line in git_lines(root, "log", *_ALL, "--format=%ae%x01%ce"):
         yield from {email for email in line.split("\x01") if email}
+
+
+def tagger_emails(root: str) -> Iterator[str]:
+    """Los correos de quien creó cada etiqueta anotada."""
+    for line in git_lines(root, "for-each-ref", "--format=%(taggeremail)", "refs/tags"):
+        if line:
+            yield line.strip("<>")
 
 
 _ESCAPE = re.compile(r'\\([0-7]{3}|.)')

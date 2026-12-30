@@ -55,7 +55,7 @@ class Hit:
 
 _PLACEHOLDER = re.compile(
     r"(?i)example|ejemplo|placeholder|change[_-]?me|your|tu[_-]|xxxx|\*{4}|\.{3}|[<>]|\$\{|\{\{"
-    r"|dummy|fake|000000|123456"
+    r"|dummy|fake|000000|123456|a-z"
 )
 _OBVIOUS_EXAMPLE = re.compile(r"(?i)example|ejemplo|x{6,}|0{8,}")
 _PLACEHOLDER_WORDS = {"password", "pass", "passwd", "pwd", "secret", "contraseña", "token", "user"}
@@ -76,7 +76,7 @@ def entropy(value: str) -> float:
     return -sum(n / len(value) * math.log2(n / len(value)) for n in counts.values())
 
 
-_WORD_PART = re.compile(r"[A-Z]?[a-z]*\d{0,4}|[A-Z]*\d{0,4}")
+_WORD_PART = re.compile(r"[A-Z]?[a-zá-ú]*\d{0,4}|[A-Z]*\d{0,4}")
 
 
 def _only_words(value: str) -> bool:
@@ -109,7 +109,7 @@ def _service_key(match: "re.Match[str]") -> bool:
 
 
 # Referencias al entorno, rutas y direcciones de contratos (0x + 40): no son el secreto.
-_NOT_A_VALUE = re.compile(r"(?i)env\(|process\.env|import\.meta|os\.|/|0x[a-f0-9]{40}$")
+_NOT_A_VALUE = re.compile(r"(?i)env\(|process\.env|import\.meta|os\.|~?/|0x[a-f0-9]{40}$")
 
 
 def _generic_key(match: "re.Match[str]") -> bool:
@@ -118,16 +118,33 @@ def _generic_key(match: "re.Match[str]") -> bool:
 
 
 _EXAMPLE_PASSWORD = re.compile(
-    r"(?i)[$<\[{*]|%[sd(]|\d{2,5}[,;)]"  # una variable, un hueco por rellenar, o un puerto y no una contraseña
-    r"|.*(?:example|ejemplo|change[_-]?me|your|xxxx|\*{3}|dummy|fake|passw|contrase)|tu[_-]|clave$"
+    r"(?i)[$<\[{]|#\{|%[sd(]|\d{2,5}[,;)]"  # una variable, un hueco por rellenar, o un puerto y no una contraseña
+    r"|.*(?:example|ejemplo|change[_-]?me|your|xxxx|\*{3}|dummy|fake|passwo|passwd|contrase)|tu[_-]|clave$"
 )
+_EXAMPLE_HOST = re.compile(r"(?i)(?:.*\.)?(?:example|ejemplo)(?:\.\w+)?$")
 
 
 def _url_password(match: "re.Match[str]") -> bool:
     user, password = match.group(1), match.group(2)
     if password == user or password.lower() in _PLACEHOLDER_WORDS:
         return False  # postgres:postgres, root:root, user:password: lo de los tutoriales
-    return not _EXAMPLE_PASSWORD.match(password)
+    return not (_EXAMPLE_PASSWORD.match(password) or _EXAMPLE_HOST.match(match.group(3)))
+
+
+def _connection_password(match: "re.Match[str]") -> bool:
+    password = match.group(1)
+    before = match.group(0)[: match.start(1) - match.start()].lower()
+    return not (
+        password.lower() in before  # «User Id=postgres;Password=postgres»
+        or "devstoreaccount" in before  # la clave pública del emulador de Azure
+        or password.lower() in _PLACEHOLDER_WORDS
+        or _EXAMPLE_PASSWORD.match(password)
+        or re.search(r"[()]|^[A-Za-z_]+\.[A-Za-z_.]+$", password)  # código: «pwd=process.cwd()», «this.pass»
+    )
+
+
+def _aws_secret(match: "re.Match[str]") -> bool:
+    return _known_key(match) and looks_random(match.group(1))
 
 
 def _jwt_payload(match: "re.Match[str]") -> dict:
@@ -182,7 +199,7 @@ _GENERIC_USERS = {
     "shared", "user", "username", "usuario", "you", "yourname", "tu-usuario", "tu_usuario",
     "tu-nombre", "tu_nombre", "runner", "me", "name", "nombre", "public", "default", "ubuntu",
     "root", "admin", "app", "node", "vscode", "codespace", "xxx", "pi", "vagrant", "git", "www",
-    "deploy", "docker", "ec2-user", "deno", "nextjs", "coder", "hello",
+    "deploy", "docker", "ec2-user", "deno", "nextjs", "coder", "hello", "linuxbrew", "foo", "test", "myuser", "...",
 }
 
 
@@ -236,9 +253,10 @@ def _r(pattern: str) -> "re.Pattern[str]":
 
 
 _JWT = _r(r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")
+# «ñ» puede venir como «n» con tilde aparte (macOS) o ilegible (un archivo en Windows-1252).
+_CONTRASENA = "contrase(?:ñ|n\u0303?|\ufffd)a"
 _SECRET_NAME = (
-    r"(?:[A-Z0-9_]{0,40}(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|ACCESS_KEY|PRIVATE_KEY)[A-Z0-9_]{0,40}"
-    r"|[a-z._-]{0,40}(?:password|secret|token|api_?key))"
+    rf"[\w.-]{{0,40}}(?:password|passwd|{_CONTRASENA}|secret|token(?!iz)|api[_-]?key|access[_-]?key|private[_-]?key)\w{{0,40}}"
 )
 _GENERIC_WHY = "Parece un valor secreto real, no uno de ejemplo."
 _GENERIC_FIX = (
@@ -283,9 +301,10 @@ _SERVICE_RULES = tuple(
 RULES: Sequence[Rule] = (
     Rule(
         "clave-privada", BLOCK, "Clave privada",
-        # Seguida de fin de línea o de «\n» (como en un JSON de cuenta de servicio), no de unas
-        # comillas: así no salta con el código que solo busca esa cabecera.
-        _r(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY(?: BLOCK)?-----(?=\s*$|\\n|\\r)"),
+        # Seguida de fin de línea, de «\n» (como en un JSON de cuenta de servicio) o de la propia clave en
+        # base64, no solo de unas comillas: así no salta con el código que solo busca esa cabecera.
+        _r(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY(?: BLOCK)?-----"
+           r"(?=\s*$|\\+[nr]|[\s\"',]{0,9}(?:M[A-P]|b3Bl)[A-Za-z0-9+/]{12})"),
         "Con ella se puede entrar en tus servidores o firmar como si fueras tú.",
         "Saca el archivo del repo, genera un par de claves nuevo y cambia la clave pública donde la uses.",
     ),
@@ -294,6 +313,13 @@ RULES: Sequence[Rule] = (
         _r(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])"),
         "Hay bots que rastrean GitHub buscándolas y montan servidores a tu cargo en minutos.",
         ROTATE, validate=_known_key,
+    ),
+    Rule(
+        "clave-aws", BLOCK, "Clave secreta de AWS",
+        _r(r"(?i)(?:aws_?secret\w{0,20}|secret_?access_?key)\\?[\"']?\s{0,9}(?:=>|[:=])\s{0,9}\\?[\"']?"
+           r"([A-Za-z0-9/+]{40})(?![A-Za-z0-9/+=])"),
+        "Hay bots que rastrean GitHub buscándolas y montan servidores a tu cargo en minutos.",
+        ROTATE, group=1, validate=_aws_secret,
     ),
     Rule(
         "token-github", BLOCK, "Token de GitHub",
@@ -346,7 +372,7 @@ RULES: Sequence[Rule] = (
     ),
     Rule(
         "token-slack", BLOCK, "Token de Slack",
-        _r(r"(?<![A-Za-z0-9])(?:xox[baprs]|xapp)-[A-Za-z0-9-]{10,}"),
+        _r(r"(?<![A-Za-z0-9])(?:xox[a-eprs]|xapp)-[A-Za-z0-9-]{10,}"),
         "Permite leer y escribir mensajes en tu espacio de Slack.",
         ROTATE, validate=_service_key,
     ),
@@ -381,10 +407,20 @@ RULES: Sequence[Rule] = (
     ),
     Rule(
         "url-con-clave", BLOCK, "Dirección con usuario y contraseña",
-        _r(r"\b[a-z][a-z0-9+.-]{1,15}://([^\s/:@\"']{0,64}):([^\s/\"']{3,})@[\w.-]+"),
+        _r(r"\b[a-z][a-z0-9+.-]{1,15}://([^\s/:@\"']{0,64}):([^\s/\"']{3,})@([\w.-]+|[\[$%{])"),
         "Es la dirección de tu base de datos o servicio, con la contraseña dentro.",
         "Cambia la contraseña y guarda la dirección en una variable de entorno.",
         group=2, validate=_url_password,
+    ),
+    Rule(
+        "cadena-conexion", BLOCK, "Cadena de conexión con contraseña",
+        # «Server=…;User Id=…;Password=…» (.NET, ODBC), «AccountName=…;AccountKey=…» (Azure),
+        # «jdbc:…?user=…&password=…» y «host=… user=… password=…» (PostgreSQL).
+        _r(r"(?i)\b(?:server|data source|host|accountname|endpoint|user id|uid|user)\s?=(?:[^\"',]|,\d){1,200}?"
+           r"[;&\s](?:password|pwd|accountkey|sharedaccesskey)\s?=\s?([^;&\"'`»\s,]{3,})"),
+        "Es la dirección de tu base de datos o servicio, con la contraseña dentro.",
+        "Cambia la contraseña y guarda la cadena entera en una variable de entorno.",
+        group=1, validate=_connection_password,
     ),
     Rule(
         "clave-supabase", BLOCK, "Clave «service_role» de Supabase",
@@ -403,7 +439,7 @@ RULES: Sequence[Rule] = (
     ),
     Rule(
         "token-peticion", REVIEW, "Token en una cabecera o en una dirección",
-        _r(r"(?i)(?:\bbearer\s{1,9}|[?&](?:api_?key|access_token|token|key)=)([\w.~+/-]{20,}=*)"),
+        _r(r"(?i)(?:\b(?:bearer|basic)\s{1,9}|[?&](?:api_?key|access_token|token|key)=)([\w.~+/-]{20,}=*)"),
         "Es frecuente en .mcp.json, en ejemplos de curl y en llamadas copiadas del navegador.",
         "Si es real, revócalo y léelo de una variable de entorno.",
         group=1, validate=_generic_key,
@@ -413,17 +449,18 @@ RULES: Sequence[Rule] = (
         "clave-generica", REVIEW, "Posible contraseña o clave escrita en el código",
         # «\\?» delante de las comillas: así guardan el código los notebooks de Jupyter.
         _r(
-            r"(?i)\b[\w.-]{0,40}(?:password|passwd|pwd|contraseña|clave|secret|api[_-]?key|access[_-]?key|token)"
-            r"[\w.-]{0,40}\\?[\"']?\s*[:=]\s*\\?[\"']([^\"'\s\\]{12,})\\?[\"']"
+            rf"(?i)\b[\w.-]{{0,40}}(?:password|passwd|pwd|{_CONTRASENA}|clave|secret|api[_-]?key|access[_-]?key|token(?!iz))"
+            # «: string =» es de TypeScript; «=>» y «define('X', '…')», de PHP; «:=», de Go.
+            r"[\w.-]{0,40}\\?[\"']?\s*(?::\s*str(?:ing)?\s*(?==))?(?:=>|:=|[:=]|(?<=[\"']),)\s*\\?[\"'`]([^\"'`\s\\]{12,})\\?[\"'`]"
         ),
         _GENERIC_WHY, _GENERIC_FIX, group=1, validate=_generic_key,
     ),
-    # Sin comillas: .env.example, YAML, Dockerfile, scripts de shell.
+    # Sin comillas: .env.example, YAML, Dockerfile, scripts de shell. Si acaba en «;» o «,», es código.
     Rule(
         "clave-generica", REVIEW, "Posible contraseña o clave escrita en el código",
         _r(
-            rf"^\s*(?:(?:export\s+|ENV\s+|-\s+)?{_SECRET_NAME}\s{{0,9}}[:=]|ENV\s+{_SECRET_NAME}\s)"
-            r"\s{0,9}([^\s\"'#$<{(]{16,})\s*(?:#.*)?$"
+            rf"(?i)^\s*(?:(?:export\s+|ENV\s+|-\s+)?{_SECRET_NAME}\s{{0,9}}[:=]|ENV\s+{_SECRET_NAME}\s)"
+            r"\s{0,9}([^\s\"'#$<{(]{12,})(?<![;,])\s*(?:#.*)?$"
         ),
         _GENERIC_WHY, _GENERIC_FIX, group=1, validate=_generic_key,
     ),
