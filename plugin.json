@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "shipcheck",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Revisa un repo antes de hacerlo público: claves, datos personales, historial de git y lo básico. Avisos en español, con el porqué y el arreglo.",
   "author": {
     "name": "Mateo Martínez",

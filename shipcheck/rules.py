@@ -12,9 +12,9 @@ from typing import Callable, Iterator, List, Optional, Sequence, Tuple
 BLOCK, REVIEW, IMPROVE = "bloquea", "revisa", "mejora"
 SEVERITIES = (BLOCK, REVIEW, IMPROVE)
 
-# Las líneas más largas se miran por trozos (en los archivos) o se recortan (en el historial),
-# para que un archivo minificado no dispare las expresiones regulares.
-MAX_LINE = 5000
+# Las líneas más largas se miran por trozos de este tamaño, para que un archivo minificado no dispare
+# las expresiones regulares.
+MAX_LINE = 20_000
 
 ROTATE = (
     "Dala por perdida: revócala en el panel del servicio, crea otra y léela de una "
@@ -33,6 +33,10 @@ class Rule:
     kind: str = "secret"  # "secret" o "personal"
     group: int = 0  # grupo de la expresión regular que contiene el dato
     validate: Optional[Callable[["re.Match[str]"], bool]] = None
+    # Si la línea (en minúsculas) no lleva ninguno de estos textos, la regla no puede saltar. Buscarlos
+    # cuesta mucho menos que la expresión regular: sin ellos, un historial con el JavaScript minificado
+    # de cada despliegue tarda cinco veces más.
+    needs: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -54,11 +58,14 @@ class Hit:
 # Cada validador recibe la coincidencia entera y dice si es un dato de verdad.
 
 _PLACEHOLDER = re.compile(
-    r"(?i)example|ejemplo|placeholder|change[_-]?me|your|tu[_-]|xxxx|\*{4}|\.{3}|[<>]|\$\{|\{\{"
-    r"|dummy|fake|000000|123456"
+    r"(?i)example|ejemplo|placeholder|change[_-]?me|your|tu[_-]|xxxx|\*{4}|\.{3}|[<>]|[$#]\{|\{\{"
+    r"|dummy|fake|000000|123456|a-z"
 )
 _OBVIOUS_EXAMPLE = re.compile(r"(?i)example|ejemplo|x{6,}|0{8,}")
-_PLACEHOLDER_WORDS = {"password", "pass", "passwd", "pwd", "secret", "contraseña", "token", "user"}
+_PLACEHOLDER_WORDS = {
+    "password", "pass", "passwd", "pwd", "secret", "contraseña", "token", "user", "null", "none", "undefined",
+    "true", "false",
+}
 
 
 def looks_like_placeholder(value: str) -> bool:
@@ -76,7 +83,7 @@ def entropy(value: str) -> float:
     return -sum(n / len(value) * math.log2(n / len(value)) for n in counts.values())
 
 
-_WORD_PART = re.compile(r"[A-Z]?[a-z]*\d{0,4}|[A-Z]*\d{0,4}")
+_WORD_PART = re.compile(r"[A-Z]?[a-zá-ú]*\d{0,4}|[A-Z]*\d{0,4}")
 
 
 def _only_words(value: str) -> bool:
@@ -88,7 +95,8 @@ def looks_random(value: str, min_entropy: float = 3.5) -> bool:
     if "://" in value or _only_words(value):
         return False
     mixed = any(c.isdigit() for c in value) and any(c.isalpha() for c in value)
-    return mixed and entropy(value) >= min_entropy
+    # Una cadena corta no llega a 3,5 aunque sea aleatoria: con 12 caracteres, basta con que se repita uno.
+    return mixed and entropy(value) >= min(min_entropy, 0.88 * math.log2(len(value)))
 
 
 def _known_key(match: "re.Match[str]") -> bool:
@@ -108,8 +116,13 @@ def _service_key(match: "re.Match[str]") -> bool:
     return _known_key(match) and not _only_words(value) and entropy(value) >= 3.0
 
 
-# Referencias al entorno, rutas y direcciones de contratos (0x + 40): no son el secreto.
-_NOT_A_VALUE = re.compile(r"(?i)env\(|process\.env|import\.meta|os\.|/|0x[a-f0-9]{40}$")
+# Referencias al entorno, rutas, direcciones de contratos (0x + 40), «data[0].x» y reglas de validación de Laravel.
+_NOT_A_VALUE = re.compile(
+    r"(?i)env\(|&&|:|sha\d{3}-|process\.env|import\.meta|os\.|~?/|0x[a-f0-9]{40}$|\w+\[\d*\]"
+    r"|(?:required|nullable|sometimes)\b|(?:exists|unique|same|different|min|max|size):"
+    r"|[A-Za-z_.]+\[[^\]]*\]"  # «tokens[idx1]»
+    r"|(?:pk_test|pk_live|sb_publishable|phc)_"  # públicas por diseño: Stripe, Clerk, Supabase y PostHog
+)
 
 
 def _generic_key(match: "re.Match[str]") -> bool:
@@ -117,17 +130,85 @@ def _generic_key(match: "re.Match[str]") -> bool:
     return not _NOT_A_VALUE.match(value) and not looks_like_placeholder(value) and looks_random(value)
 
 
-_EXAMPLE_PASSWORD = re.compile(
-    r"(?i)[$<\[{*]|%[sd(]|\d{2,5}[,;)]"  # una variable, un hueco por rellenar, o un puerto y no una contraseña
-    r"|.*(?:example|ejemplo|change[_-]?me|your|xxxx|\*{3}|dummy|fake|passw|contrase)|tu[_-]|clave$"
+# «config.apiKeyV2», «a.b1=c.d2»: nombres de código, con los números solo al final de cada palabra.
+_CODE = re.compile(
+    r"[A-Za-z_]+\d{0,4}(?:[.=+/:-][A-Za-z_]+\d{0,4})*$|[A-Za-z_][\w.]*\("
+    r"|.*(?:&&|\|\||==|=>|!=|\?\.|::|\$\d{1,3}$|\{$)"  # «CancelToken$1» es de los empaquetadores
 )
 
 
+def _bare_key(match: "re.Match[str]") -> bool:
+    """Sin comillas podría ser código: se descartan las llamadas y los nombres largos («tokens_1.ServiceTokensV4»)."""
+    value = match.group(1)
+    called = match.string[match.end():match.end() + 1] == "("
+    long_name = len(re.findall("[a-z]{5,}", value)) > 1 and sum(c.isdigit() for c in value) * 6 < len(value)
+    if called or long_name or _CODE.match(value) or not _generic_key(match):
+        return False
+    # Con solo un espacio en medio, únicamente en «--token X», «setx API_KEY X» y «ENV API_KEY X».
+    before, middle = match.string[:match.start()], match.string[match.start():match.start(1)]
+    return bool(re.search(r"[:=|>]|\s(?:es|is)\s", middle) or re.search(r"(?i)(?:--|\b(?:setx?|env)\s)[\w-]{0,40}$", before))
+
+
+_EXAMPLE_PASSWORD = re.compile(
+    r"(?i)[$<\[{]|#\{|%[sd(]|\d{2,5}[,;)]"  # una variable, un hueco por rellenar, o un puerto y no una contraseña
+    r"|.*(?:example|ejemplo|change[_-]?me|your|xxxx|\*{3}|dummy|fake)|tu[_-]|clave$"
+    r"|(?:my|mi|the|la|db|user|root|admin|test|some)?[_-]?(?:password|passwd|contrase\S{1,2}a)$"
+)
+_EXAMPLE_HOST = re.compile(r"(?i)(?:.*\.)?(?:example|ejemplo)(?:\.\w+)?$")
+_LOCAL = ("localhost", "127.0.0.1", "0.0.0.0", "::1", "(localdb)")
+
+
 def _url_password(match: "re.Match[str]") -> bool:
-    user, password = match.group(1), match.group(2)
+    user, password, host = match.groups()
     if password == user or password.lower() in _PLACEHOLDER_WORDS:
         return False  # postgres:postgres, root:root, user:password: lo de los tutoriales
-    return not _EXAMPLE_PASSWORD.match(password)
+    if "." not in host and re.search("(?i)passwo|passwd|contrase", password):
+        return False  # «mypassword1@localhost», «password123@db»: también
+    return not (_EXAMPLE_PASSWORD.match(password) or _EXAMPLE_HOST.match(host))
+
+
+_HOST_KEY = re.compile(r"(?i)\b(?:server|data source|host|endpoint)\s?=\s?(?:\w+:)?(?://)?([^\s;,&\"'`]+)")
+
+
+def _servers(match: "re.Match[str]") -> List[str]:
+    """Los servidores de esa misma conexión, no los de otra que esté en la misma línea."""
+    if match.re.groups == 3:  # postgres://usuario:contraseña@servidor
+        return [match.string[match.start(3):match.start(3) + 100]]
+    # Lo que sigue a la conexión hasta que se cierran las comillas: «…;Password=…;Server=…».
+    after = re.match(r"[^\"'`]{0,200}", match.string[match.end():]).group(0)
+    found = _HOST_KEY.findall(match.group(0) + after)
+    # «jdbc:mysql://servidor/app?user=…&password=…»: va delante, sin espacios en medio.
+    url = re.search(r"://([^\s\"'`]*)$", match.string[max(0, match.start() - 300):match.start()])
+    return found + ([url.group(1)] if url else [])
+
+
+def _all_servers(match: "re.Match[str]", pattern: str) -> bool:
+    """True si se sabe cuál es el servidor y encaja con `pattern`. Con que haya otro distinto, False."""
+    servers = _servers(match)
+    return bool(servers) and all(re.match(rf"(?i)(?:{pattern})(?![\w.-])", server) for server in servers)
+
+
+def _connection_password(match: "re.Match[str]") -> bool:
+    password = match.group(1)
+    same_user = rf"(?i)\b(?:user id|uid|user|username)\s?=\s?{re.escape(password)}(?![^;&\s\"'])"
+    return not (
+        re.search(same_user, match.group(0))  # «User Id=postgres;Password=postgres»
+        or "devstoreaccount" in match.group(0)  # la clave pública del emulador de Azure
+        or password.lower() in _PLACEHOLDER_WORDS
+        or _EXAMPLE_PASSWORD.match(password)
+        or _all_servers(match, r"(?:[\w-]+\.)*(?:example|ejemplo)\.\w+")
+        # Código y no una contraseña: «pwd=process.cwd()», «password=leer(1)», «password=this.pass», «= :password».
+        or re.search(r"^[:@]\w+$|\(\)|\)\.|^[^(]*\)|^[A-Za-z_][\w.]*\((?:[^)]*|.*\))$|^[A-Za-z_]+\.[A-Za-z_.]+$", password)
+    )
+
+
+def _on_this_computer(match: "re.Match[str]") -> bool:
+    """La conexión es a localhost: la contraseña no abre nada desde fuera."""
+    return _all_servers(match, rf"\[?(?:{'|'.join(map(re.escape, _LOCAL))})\]?")
+
+
+def _aws_secret(match: "re.Match[str]") -> bool:
+    return _known_key(match) and looks_random(match.group(1))
 
 
 def _jwt_payload(match: "re.Match[str]") -> dict:
@@ -182,7 +263,7 @@ _GENERIC_USERS = {
     "shared", "user", "username", "usuario", "you", "yourname", "tu-usuario", "tu_usuario",
     "tu-nombre", "tu_nombre", "runner", "me", "name", "nombre", "public", "default", "ubuntu",
     "root", "admin", "app", "node", "vscode", "codespace", "xxx", "pi", "vagrant", "git", "www",
-    "deploy", "docker", "ec2-user", "deno", "nextjs", "coder", "hello",
+    "deploy", "docker", "ec2-user", "deno", "nextjs", "coder", "hello", "linuxbrew", "foo", "test", "myuser", "...",
 }
 
 
@@ -236,10 +317,15 @@ def _r(pattern: str) -> "re.Pattern[str]":
 
 
 _JWT = _r(r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")
-_SECRET_NAME = (
-    r"(?:[A-Z0-9_]{0,40}(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|ACCESS_KEY|PRIVATE_KEY)[A-Z0-9_]{0,40}"
-    r"|[a-z._-]{0,40}(?:password|secret|token|api_?key))"
+# «ñ» puede venir como «n» con tilde aparte (macOS) o ilegible (un archivo en Windows-1252).
+_CONTRASENA = "contrase(?:ñ|n\u0303?|\ufffd)a"
+# «pass» y «key» sueltos sí («DB_PASS», «STRIPE_KEY»), pero no «passenger», «bypass»,
+# «keyboard» ni las que ya dicen que son públicas («RECAPTCHA_SITE_KEY», «VAPID_PUBLIC_KEY»).
+_SECRET_WORD = (
+    rf"(?:passw(?:or)?d|(?<!by)(?<!com)pass(?![a-z])|pwd|{_CONTRASENA}|clave|secret"
+    r"|(?:api|access|private)[_-]?key|(?<!site)(?<!public)_key(?![a-z])|token(?!iz))"
 )
+_SECRET_NEEDS = ("pass", "pwd", "contrase", "clave", "secret", "key", "token")
 _GENERIC_WHY = "Parece un valor secreto real, no uno de ejemplo."
 _GENERIC_FIX = (
     "Si lo es, cámbialo y léelo de una variable de entorno. Si no, añade el archivo a .shipcheckignore."
@@ -247,53 +333,107 @@ _GENERIC_FIX = (
 _PHONE_WHY = "Un teléfono en un repo público acaba en listas de spam y de estafas."
 _PHONE_FIX = "Quítalo. Si es de un cliente o de otra persona, no debería estar en un repo público."
 
-# (servicio, patrón). Los formatos salen de la documentación de cada servicio o, si no los publica,
-# de las reglas de gitleaks y trufflehog.
+# (servicio, patrón, textos que lleva siempre, en minúsculas). Los formatos salen de la documentación
+# de cada servicio o, si no los publica, de las reglas de gitleaks y trufflehog.
 _SERVICES = (
-    ("Supabase", r"sb_secret_[\w-]{20,}|sbp_[a-f0-9]{40}"),
-    ("Vercel", r"vc[pikar]_[A-Za-z0-9]{24,}"),
-    ("Cloudflare", r"cf(?:k|ut|at|ast)_[A-Za-z0-9]{40,}"),
-    ("Resend", r"re_[A-Za-z0-9]{8}_[A-Za-z0-9]{24}"),
-    ("Groq", r"gsk_[A-Za-z0-9]{52}"),
-    ("Hugging Face", r"hf_[A-Za-z0-9]{34}"),
-    ("Replicate", r"r8_[\w-]{37}"),
-    ("ElevenLabs", r"sk_[a-f0-9]{48}"),
-    ("OpenRouter", r"sk-or-(?:v1-)?[A-Za-z0-9]{32,}"),
-    ("Google (Gemini u OAuth)", r"AQ\.Ab[\w-]{30,}|GOCSPX-[\w-]{28}"),
-    ("xAI", r"xai-\w{80}"),
-    ("Perplexity", r"pplx-[A-Za-z0-9]{48}"),
-    ("npm", r"npm_[A-Za-z0-9]{36}"),
-    ("PyPI", r"pypi-[\w-]{85,}"),
-    ("SendGrid", r"SG\.[\w-]{20,24}\.[\w-]{39,50}"),
-    ("GitLab", r"glpat-[\w-]{20,}"),
-    ("Notion", r"ntn_[A-Za-z0-9]{40,}"),
-    ("Linear", r"lin_api_[A-Za-z0-9]{40}"),
-    ("Discord (bot)", r"(?<![_.-])[MNO][\w-]{23,27}\.[\w-]{6}\.[\w-]{27,}"),
+    ("Supabase", r"sb_secret_[\w-]{20,}|sbp_[a-f0-9]{40}", ("sb_secret_", "sbp_")),
+    ("Vercel", r"vc[pikar]_[A-Za-z0-9]{24,}", ("vcp_", "vci_", "vck_", "vca_", "vcr_")),
+    ("Cloudflare", r"cf(?:k|ut|at|ast)_[A-Za-z0-9]{40,}", ("cfk_", "cfut_", "cfat_", "cfast_")),
+    ("Resend", r"re_[A-Za-z0-9]{8}_[A-Za-z0-9]{24}", ("re_",)),
+    ("Groq", r"gsk_[A-Za-z0-9]{52}", ("gsk_",)),
+    ("Hugging Face", r"hf_[A-Za-z0-9]{34}", ("hf_",)),
+    ("Replicate", r"r8_[\w-]{37}", ("r8_",)),
+    ("ElevenLabs", r"sk_[a-f0-9]{48}", ("sk_",)),
+    ("OpenRouter", r"sk-or-(?:v1-)?[A-Za-z0-9]{32,}", ("sk-or-",)),
+    ("Google (Gemini u OAuth)", r"AQ\.Ab[\w-]{30,}|GOCSPX-[\w-]{28}", ("aq.ab", "gocspx-")),
+    ("xAI", r"xai-\w{80}", ("xai-",)),
+    ("Perplexity", r"pplx-[A-Za-z0-9]{48}", ("pplx-",)),
+    ("npm", r"npm_[A-Za-z0-9]{36}", ("npm_",)),
+    ("PyPI", r"pypi-[\w-]{85,}", ("pypi-",)),
+    ("SendGrid", r"SG\.[\w-]{20,24}\.[\w-]{39,50}", ("sg.",)),
+    ("GitLab", r"glpat-[\w-]{20,}", ("glpat-",)),
+    ("Notion", r"ntn_[A-Za-z0-9]{40,}", ("ntn_",)),
+    ("Linear", r"lin_api_[A-Za-z0-9]{40}", ("lin_api_",)),
+    ("Discord (bot)", r"(?<![_.-])[MNO][\w-]{23,27}\.[\w-]{6}\.[\w-]{27,}", (".",)),
 )
 _SERVICE_RULES = tuple(
     Rule(
         "clave-servicio", BLOCK, f"Clave de {name}",
         _r(rf"(?<![A-Za-z0-9])(?:{pattern})(?![A-Za-z0-9])"),
         "Quien la tenga puede usar tu cuenta, gastar tu saldo o leer tus datos.",
-        ROTATE, validate=_service_key,
+        ROTATE, validate=_service_key, needs=needs,
     )
-    for name, pattern in _SERVICES
+    for name, pattern, needs in _SERVICES
+)
+
+_SERVER_KEY = r"(?:server|data source|host|accountname|endpoint|user id|uid|user)"
+_PASSWORD_KEY = r"(?:password|pwd|accountkey|sharedaccesskey)"
+_PASSWORD_VALUE = r"\s?=\s?([^;&\"'`»\s,]{3,200})"
+_ADDRESSES = (
+    (
+        "url-con-clave", "Dirección con usuario y contraseña",
+        _r(r"\b[a-z][a-z0-9+.-]{1,15}://([^\s/:@\"']{0,64}):([^\s/\"']{3,200})@([\w.-]+|[\[$%{])"),
+        2, _url_password, ("://",),
+    ),
+    (
+        "cadena-conexion", "Cadena de conexión con contraseña",
+        # «Server=…;User Id=…;Password=…» (.NET, ODBC), «AccountName=…;AccountKey=…» (Azure),
+        # «jdbc:…?user=…&password=…» y «host=… user=… password=…» (PostgreSQL).
+        _r(rf"(?i)\b{_SERVER_KEY}\s?=(?:[^\"',]|,\d){{1,200}}?[;&\s]{_PASSWORD_KEY}{_PASSWORD_VALUE}"),
+        1, _connection_password, ("password", "pwd", "accountkey", "sharedaccesskey"),
+    ),
+    (
+        "cadena-conexion", "Cadena de conexión con contraseña",
+        # Lo mismo con la contraseña delante: «Password=…;Server=…».
+        _r(rf"(?i)\b{_PASSWORD_KEY}{_PASSWORD_VALUE};\s?(?:[\w ]{{1,30}}=[^;\"']{{0,80}};\s?){{0,6}}{_SERVER_KEY}\s?=[^;\"']+"),
+        1, _connection_password, ("password", "pwd", "accountkey", "sharedaccesskey"),
+    ),
+)
+_ADDRESS_RULES = (
+    # Las de localhost van delante: con ellas avisa, pero no bloquea.
+    *(
+        Rule(
+            "clave-local", REVIEW, f"{title} (de tu ordenador)", pattern,
+            "Con localhost no sirve desde fuera, pero si usas la misma contraseña en otro sitio, sí.",
+            "Si es de verdad, cámbiala y guárdala en una variable de entorno.", group=group, needs=_LOCAL,
+            validate=lambda match, check=check: _on_this_computer(match) and check(match),
+        )
+        for _, title, pattern, group, check, _ in _ADDRESSES
+    ),
+    *(
+        Rule(
+            code, BLOCK, title, pattern,
+            "Es la dirección de tu base de datos o servicio, con la contraseña dentro.",
+            "Cambia la contraseña y guarda la dirección entera en una variable de entorno.",
+            group=group, validate=check, needs=needs,
+        )
+        for code, title, pattern, group, check, needs in _ADDRESSES
+    ),
 )
 
 RULES: Sequence[Rule] = (
     Rule(
         "clave-privada", BLOCK, "Clave privada",
-        # Seguida de fin de línea o de «\n» (como en un JSON de cuenta de servicio), no de unas
-        # comillas: así no salta con el código que solo busca esa cabecera.
-        _r(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY(?: BLOCK)?-----(?=\s*$|\\n|\\r)"),
+        # Seguida de fin de línea, de «\n» (como en un JSON de cuenta de servicio) o de la propia clave en
+        # base64, no solo de unas comillas: así no salta con el código que solo busca esa cabecera.
+        _r(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY(?: BLOCK)?-----"
+           r"(?=\s*$|\\+[nr]|[\s\"',]{0,9}(?:M[A-P]|b3Bl)[A-Za-z0-9+/]{12})"),
         "Con ella se puede entrar en tus servidores o firmar como si fueras tú.",
         "Saca el archivo del repo, genera un par de claves nuevo y cambia la clave pública donde la uses.",
+        needs=("private key",),
     ),
     Rule(
         "clave-aws", BLOCK, "Clave de acceso de AWS",
         _r(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])"),
         "Hay bots que rastrean GitHub buscándolas y montan servidores a tu cargo en minutos.",
-        ROTATE, validate=_known_key,
+        ROTATE, validate=_known_key, needs=("akia", "asia"),
+    ),
+    Rule(
+        "clave-aws", BLOCK, "Clave secreta de AWS",
+        _r(r"(?i)(?:aws_?secret\w{0,20}|secret_?access_?key)\\?[\"']?\s{0,9}(?:=>|[:=])\s{0,9}\\?[\"']?"
+           r"([A-Za-z0-9/+]{40})(?![A-Za-z0-9/+=])"),
+        "Hay bots que rastrean GitHub buscándolas y montan servidores a tu cargo en minutos.",
+        ROTATE, group=1, validate=_aws_secret, needs=("secret",),
     ),
     Rule(
         "token-github", BLOCK, "Token de GitHub",
@@ -301,12 +441,14 @@ RULES: Sequence[Rule] = (
         "Da acceso a tus repos, también a los privados.",
         "Revócalo en GitHub → Settings → Developer settings → Personal access tokens y crea otro.",
         validate=_known_key,
+        needs=("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"),
     ),
     Rule(
         "clave-anthropic", BLOCK, "Clave de API de Anthropic",
         _r(r"(?<![A-Za-z0-9])sk-ant-[A-Za-z0-9_-]{20,}"),
         "Cualquiera puede gastar tu saldo de la API con ella.",
         ROTATE, validate=_service_key,
+        needs=("sk-ant-",),
     ),
     *_SERVICE_RULES,
     Rule(
@@ -314,6 +456,7 @@ RULES: Sequence[Rule] = (
         _r(r"(?<![A-Za-z0-9])sk-(?!ant-|or-)(?:proj-)?[A-Za-z0-9_-]{32,}"),
         "Cualquiera puede gastar tu saldo de la API con ella.",
         ROTATE, validate=_openai_key,
+        needs=("sk-",),
     ),
     Rule(
         "clave-stripe", BLOCK, "Clave secreta de Stripe (modo real)",
@@ -321,6 +464,7 @@ RULES: Sequence[Rule] = (
         "Permite ver a tus clientes, devolver pagos y mover dinero en tu cuenta.",
         "Revócala en el panel de Stripe → Desarrolladores → Claves de API y crea otra.",
         validate=_known_key,
+        needs=("k_live_",),
     ),
     Rule(
         "webhook-stripe", BLOCK, "Secreto de webhook de Stripe",
@@ -328,6 +472,7 @@ RULES: Sequence[Rule] = (
         "Con él se pueden falsificar avisos de pago hacia tu servidor.",
         "Regenera el secreto del webhook en el panel de Stripe.",
         validate=_known_key,
+        needs=("whsec_",),
     ),
     Rule(
         "clave-stripe-test", REVIEW, "Clave de Stripe (modo de pruebas)",
@@ -335,6 +480,7 @@ RULES: Sequence[Rule] = (
         "No mueve dinero real, pero deja ver y tocar tus datos de prueba.",
         "Mejor fuera del código: léela de una variable de entorno.",
         validate=_known_key,
+        needs=("k_test_",),
     ),
     Rule(
         "clave-google", BLOCK, "Clave de API de Google",
@@ -343,20 +489,23 @@ RULES: Sequence[Rule] = (
         "Si es de Firebase para la web, es pública por diseño: restringe su uso en la consola "
         "de Google Cloud. Si es de otro servicio, bórrala y crea otra.",
         validate=_known_key,
+        needs=("aiza",),
     ),
     Rule(
         "token-slack", BLOCK, "Token de Slack",
-        _r(r"(?<![A-Za-z0-9])(?:xox[baprs]|xapp)-[A-Za-z0-9-]{10,}"),
+        _r(r"(?<![A-Za-z0-9])(?:xox[a-eprs]|xapp)-[A-Za-z0-9-]{10,}"),
         "Permite leer y escribir mensajes en tu espacio de Slack.",
         ROTATE, validate=_service_key,
+        needs=("xox", "xapp-"),
     ),
     Rule(
         "webhook-chat", BLOCK, "Webhook de Discord o de Slack",
-        _r(r"https://(?:discord(?:app)?\.com/api/webhooks/\d{17,20}/[\w-]{60,}"
+        _r(r"https://(?:(?:(?:canary|ptb)\.)?discord(?:app)?\.com/api/(?:v\d{1,2}/)?webhooks/\d{17,20}/[\w-]{60,}"
            r"|hooks\.slack\.com/(?:services|workflows|triggers)/[A-Za-z0-9+/]{40,})"),
         "Cualquiera que tenga la dirección puede publicar mensajes en tu canal.",
         "Borra el webhook, crea otro y guarda la dirección en una variable de entorno.",
         validate=_known_key,
+        needs=("discord", "hooks.slack"),
     ),
     Rule(
         "clave-cartera", BLOCK, "Clave privada de una cartera de criptomonedas",
@@ -364,6 +513,7 @@ RULES: Sequence[Rule] = (
         "Quien la tenga puede vaciar la cartera, y no se puede revocar.",
         "Pasa los fondos a una cartera nueva y no vuelvas a usar esta.",
         group=1, validate=_known_key,
+        needs=("private",),
     ),
     Rule(
         "token-registro", BLOCK, "Token de un registro de paquetes",
@@ -371,6 +521,7 @@ RULES: Sequence[Rule] = (
         "Permite publicar paquetes en tu nombre.",
         "Revócalo en el registro (en npm: Access Tokens) y usa «${NPM_TOKEN}» en el .npmrc.",
         group=1, validate=lambda match: not looks_like_placeholder(match.group(1)) and looks_random(match.group(1), 2.5),
+        needs=("_auth", "_password"),
     ),
     Rule(
         "token-telegram", BLOCK, "Token de bot de Telegram",
@@ -378,14 +529,9 @@ RULES: Sequence[Rule] = (
         "Quien lo tenga controla tu bot y lee lo que le escriben.",
         "Habla con @BotFather, usa /revoke y guarda el token nuevo en una variable de entorno.",
         validate=_known_key,
+        needs=(":",),
     ),
-    Rule(
-        "url-con-clave", BLOCK, "Dirección con usuario y contraseña",
-        _r(r"\b[a-z][a-z0-9+.-]{1,15}://([^\s/:@\"']{0,64}):([^\s/\"']{3,})@[\w.-]+"),
-        "Es la dirección de tu base de datos o servicio, con la contraseña dentro.",
-        "Cambia la contraseña y guarda la dirección en una variable de entorno.",
-        group=2, validate=_url_password,
-    ),
+    *_ADDRESS_RULES,
     Rule(
         "clave-supabase", BLOCK, "Clave «service_role» de Supabase",
         _JWT,
@@ -393,6 +539,7 @@ RULES: Sequence[Rule] = (
         "Cámbiala en Supabase → Project Settings → API Keys y úsala solo en el servidor, "
         "desde una variable de entorno.",
         validate=_service_role,
+        needs=("eyj",),
     ),
     Rule(
         "token-jwt", REVIEW, "Token JWT",
@@ -400,32 +547,52 @@ RULES: Sequence[Rule] = (
         "Puede ser una sesión abierta o una clave de servicio.",
         "Si no es de ejemplo, anúlalo y sácalo del código.",
         validate=_private_jwt,
+        needs=("eyj",),
     ),
     Rule(
         "token-peticion", REVIEW, "Token en una cabecera o en una dirección",
-        _r(r"(?i)(?:\bbearer\s{1,9}|[?&](?:api_?key|access_token|token|key)=)([\w.~+/-]{20,}=*)"),
+        _r(r"(?i)(?:\b(?:bearer|basic)\s{1,9}|[?&](?:api_?key|access_token|token|key)=)([\w.~+/-]{20,}=*)"),
         "Es frecuente en .mcp.json, en ejemplos de curl y en llamadas copiadas del navegador.",
         "Si es real, revócalo y léelo de una variable de entorno.",
         group=1, validate=_generic_key,
+        needs=("bearer", "basic", "key=", "token="),
     ),
-    # Va la última de las claves: las reglas de arriba tienen prioridad sobre el mismo trozo de línea.
+    Rule(
+        "token-peticion", REVIEW, "Usuario y contraseña en una orden de curl",
+        _r(r"\bcurl\s(?:[^\n]{0,200}?\s)?(?:-u|--user)[\s=]{0,3}[\"']?([^\s:\"']{1,64}):([^\s\"']{4,})()"),
+        "Es frecuente en los ejemplos de un README, copiados tal cual del terminal.",
+        "Si es real, cambia la contraseña y pon «$USUARIO:$CLAVE» en el ejemplo.",
+        group=2, validate=_url_password, needs=("curl",),
+    ),
+    # Van las últimas de las claves: las reglas de arriba tienen prioridad sobre el mismo trozo de línea.
+    # Un nombre que lleva «key», «token», «secret», «pass»… y, al lado, un valor con pinta de clave.
     Rule(
         "clave-generica", REVIEW, "Posible contraseña o clave escrita en el código",
-        # «\\?» delante de las comillas: así guardan el código los notebooks de Jupyter.
+        # Entre comillas. En medio cabe: «: string =» y «: &str =» (TypeScript, Rust), «'] =>» (PHP), «[] =» (C),
+        # «|| "…"» (JavaScript), «", "…"» (getenv), «" value="…"» (XML) y «\"» (los notebooks de Jupyter).
         _r(
-            r"(?i)\b[\w.-]{0,40}(?:password|passwd|pwd|contraseña|clave|secret|api[_-]?key|access[_-]?key|token)"
-            r"[\w.-]{0,40}\\?[\"']?\s*[:=]\s*\\?[\"']([^\"'\s\\]{12,})\\?[\"']"
+            rf"(?i){_SECRET_WORD}[\w.-]{{0,40}}(?:\s?:\s?[\w&\[\]| ]{{1,30}}(?==))?"
+            r"[\s\\\"'`\]\[:=>|?,]{1,12}(?:value=|b)?\\?[\"'`]{1,3}([^\"'`\s\\]{12,})\\?[\"'`]"
         ),
-        _GENERIC_WHY, _GENERIC_FIX, group=1, validate=_generic_key,
+        _GENERIC_WHY, _GENERIC_FIX, group=1, validate=_generic_key, needs=_SECRET_NEEDS,
     ),
-    # Sin comillas: .env.example, YAML, Dockerfile, scripts de shell.
     Rule(
         "clave-generica", REVIEW, "Posible contraseña o clave escrita en el código",
+        # «NOMBRE=valor» que ocupa la línea entera (.env, YAML): el valor llega hasta el final, con sus «,» y «;».
         _r(
-            rf"^\s*(?:(?:export\s+|ENV\s+|-\s+)?{_SECRET_NAME}\s{{0,9}}[:=]|ENV\s+{_SECRET_NAME}\s)"
-            r"\s{0,9}([^\s\"'#$<{(]{16,})\s*(?:#.*)?$"
+            rf"(?i)^\s*(?:(?:export|set|env)\s+|-\s+)?[\w.-]{{0,40}}{_SECRET_WORD}[\w-]{{0,40}}\s{{0,9}}[:=]\s{{0,9}}"
+            r"([^\s\"'#$<{(][^\s\"'`]{11,}?)[;,]?\s*(?:#.*)?$"
         ),
-        _GENERIC_WHY, _GENERIC_FIX, group=1, validate=_generic_key,
+        _GENERIC_WHY, _GENERIC_FIX, group=1, validate=_bare_key, needs=_SECRET_NEEDS,
+    ),
+    Rule(
+        "clave-generica", REVIEW, "Posible contraseña o clave escrita en el código",
+        # Sin comillas en cualquier otro sitio: Dockerfile, órdenes de terminal, tablas y frases de un README.
+        _r(
+            rf"(?i){_SECRET_WORD}[\w-]{{0,40}}[\"'`*)\]}}]{{0,4}}(?:\s{{0,9}}(?::-|=>|[:=|>]|\s(?:es|is)\s)[\s*]{{0,9}}|\s)"
+            r"([^\s\"'`#$<{(\[,;|)}\]\\]{12,})"
+        ),
+        _GENERIC_WHY, _GENERIC_FIX, group=1, validate=_bare_key, needs=_SECRET_NEEDS,
     ),
     Rule(
         "correo", REVIEW, "Dirección de correo",
@@ -436,6 +603,7 @@ RULES: Sequence[Rule] = (
         "Al ser público lo recogerán los bots de spam. Si es de otra persona, además no es tuyo para publicarlo.",
         "Quítalo o cámbialo por uno de contacto que no te importe que sea público.",
         kind="personal", validate=_personal_email,
+        needs=("@",),
     ),
     Rule(
         "telefono", REVIEW, "Número de teléfono",
@@ -473,6 +641,7 @@ RULES: Sequence[Rule] = (
         "Enseña tu nombre de usuario y, además, el código no funcionará en otro ordenador.",
         "Usa rutas relativas o una variable de entorno.",
         kind="personal", group=1, validate=_real_user,
+        needs=("/users/", "/home/", "\\users\\"),
     ),
 )
 
@@ -487,16 +656,25 @@ def redact(rule: Rule, raw: str) -> str:
         return f"{raw[:1]}… (nombre de usuario)"
     if rule.kind == "personal":
         return f"…{raw[-2:]}"
+    if rule.group:  # sin un prefijo conocido, cada carácter (y la longitud) ayuda a adivinarla
+        return f"{raw[:1]}… (tapada)"
     return f"{raw[: min(6, len(raw) // 4)]}… ({len(raw)} caracteres)"
 
 
 def scan_line(line: str, kinds: Sequence[str] = ("secret", "personal")) -> Iterator[Hit]:
     """Devuelve lo que una línea tiene de publicable por error."""
     line = line[:MAX_LINE]
+    lowered = line.lower()
     taken: List[Tuple[int, int]] = []  # trozos de la línea que ya son de otra regla
     for rule in RULES:
         if rule.kind not in kinds and rule.kind != "secret":
             continue
+        for text in rule.needs:
+            if text in lowered:
+                break
+        else:
+            if rule.needs:
+                continue
         for match in rule.pattern.finditer(line):
             start, end = match.span()
             if any(start < other_end and other_start < end for other_start, other_end in taken):

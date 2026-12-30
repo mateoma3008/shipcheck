@@ -96,15 +96,14 @@ class PlainFolder(TempDir):
         self.write("contactos.txt", (fakes.EMAIL + "\n") * 20)
         self.assertEqual(len(run(self.root).findings), 1)
 
-    def test_binary_big_and_lock_files_are_skipped(self):
+    def test_binary_and_lock_files_are_skipped(self):
         self.write_clean_repo_files()
         with open(os.path.join(self.root, "logo.bin"), "wb") as handle:
             handle.write(b"\0\1\2" + fakes.STRIPE_LIVE.encode())
-        self.write("grande.txt", fakes.STRIPE_LIVE + "\n" + "x" * 1_100_000)
         self.write("package-lock.json", f'{{"k": "{fakes.STRIPE_LIVE}"}}')
         result = run(self.root)
         self.assertEqual(result.findings, [])
-        self.assertEqual(result.files_skipped, 2)
+        self.assertEqual(result.files_skipped, 1)
 
     def test_symlinks_are_not_followed(self):
         self.write_clean_repo_files()

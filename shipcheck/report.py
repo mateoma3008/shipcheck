@@ -77,15 +77,15 @@ def render_text(result: Result, color: bool = False) -> str:
         out += ["Aviso: esta carpeta no es la raíz de un repo de git. Se han mirado sus archivos sin tener en "
                 "cuenta .gitignore (menos node_modules, dist, build y similares), pero no el historial.", ""]
     for reason in result.incomplete:
-        out += [f"Aviso: {reason}", ""]
+        out += [f"Aviso: {_clean(reason)}", ""]
     if result.files_ignored:
         out += [f"Ignorados por .shipcheckignore: {_plural(result.files_ignored, 'archivo', 'archivos')}.", ""]
     if result.history_ignored:
         out += ["Ignorados por .shipcheckignore en el historial: "
                 f"{_plural(result.history_ignored, 'archivo', 'archivos')}.", ""]
     if result.files_skipped:
-        out += [f"Sin mirar: {_plural(result.files_skipped, 'archivo', 'archivos')} "
-                "(binarios, de más de 1 MB o sin permiso de lectura).", ""]
+        out += [f"Sin mirar por dentro: {_plural(result.files_skipped, 'archivo binario', 'archivos binarios')} "
+                "(imágenes, PDF, bases de datos…).", ""]
 
     blocks, reviews, improves = (result.count(s) for s in SEVERITIES)
     if blocks:
